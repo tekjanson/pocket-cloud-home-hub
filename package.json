@@ -1,0 +1,16 @@
+{
+  "name": "home-hub",
+  "version": "1.3.30",
+  "private": false,
+  "description": "Unified Smart Home Overlay for Pocket Cloud — Home Assistant, Zigbee2MQTT, Frigate NVR, Node-RED & Cluster Telemetry",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node test/verify.test.js"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/tekjanson/pocket-cloud-home-hub.git"
+  }
+}

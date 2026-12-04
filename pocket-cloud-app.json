@@ -1,0 +1,35 @@
+{
+  "name": "home-hub",
+  "displayName": "Home Hub",
+  "version": "1.3.30",
+  "description": "Unified Smart Home Overlay — Home Assistant, Zigbee2MQTT, Frigate NVR, Node-RED & Pocket Cloud Telemetry",
+  "port": 3100,
+  "basePath": "/home-hub",
+  "routePrefix": "/home-hub",
+  "hostname": "home-hub.local",
+  "healthPath": "/home-hub/api/health",
+  "entry": "server.js",
+  "sharedLibs": [
+    "event-bus",
+    "app-kit",
+    "ui-kit"
+  ],
+  "defaultRole": "web",
+  "icon": "HH",
+  "color": "#0ea5e9",
+  "defaultEnv": {
+    "PORT": "3100",
+    "BASE_PATH": "/home-hub",
+    "NODE_ENV": "production",
+    "HA_URL": "http://127.0.0.1:8123",
+    "FRIGATE_URL": "http://127.0.0.1:5000",
+    "SJCAM_BRIDGE_URL": "http://127.0.0.1:3720",
+    "MQTT_HOST": "127.0.0.1",
+    "MQTT_FALLBACK_HOST": "",
+    "MQTT_PORT": "1883",
+    "Z2M_URL": "http://127.0.0.1:8081",
+    "NODERED_URL": "http://127.0.0.1:1880",
+    "CLUSTER_AGENT_URL": "http://127.0.0.1:8080",
+    "ENERGY_RATE_KWH": "0.16"
+  }
+}

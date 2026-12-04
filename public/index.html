@@ -1,0 +1,222 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+  <title>Home Hub — Pocket Cloud Smart Home Command Center</title>
+  <link rel="manifest" href="manifest.json" />
+  <link rel="icon" href="icon.svg" type="image/svg+xml" />
+  <meta name="theme-color" content="#050811" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Home Hub" />
+  <link rel="stylesheet" href="./shared-ui/tokens.css" />
+  <link rel="stylesheet" href="styles.css" />
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "./vendor/three/three.module.js"
+      }
+    }
+  </script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <div class="brand-badge">HH</div>
+        <div class="brand-text">
+          <h1 class="brand-title">Home Hub</h1>
+          <div class="brand-sub hide-mobile" id="topSubtitle">Connecting to house mesh...</div>
+          <div class="mob-sub mobile-only" id="mobSubWrap"><span class="dot" id="mobSseDot"></span><span id="mobSubtitle">Connecting to house mesh...</span></div>
+        </div>
+      </div>
+
+      <div class="status-pills" id="statusPills"></div>
+
+      <div class="top-actions">
+        <a class="btn btn-sm" href="./lights" title="Simple Lights Touch UI">Lights</a>
+        <button class="btn btn-sm btn-primary hide-mobile" id="btnWallMode" title="Wall Dashboard Mode (W)" type="button">&#x1F5A5; Wall</button>
+        <button class="btn btn-sm" id="btnSearch" title="Global Search (Ctrl+K)" type="button">&#x1F50D; <span class="hide-mobile">Search</span></button>
+        <button class="btn btn-sm hide-mobile" id="btnTempUnit" title="Toggle Fahrenheit / Celsius" type="button">&deg;F</button>
+        <button class="btn btn-sm btn-amber hide-mobile" id="btnLockAll" title="Lock all 3 Kwikset door locks" type="button">&#x1F512; Lock All</button>
+        <button class="btn btn-sm" id="btnSettings" title="Home Assistant & Connection Settings" type="button">&#x2699; <span class="hide-mobile">Setup</span></button>
+        <a class="btn btn-sm btn-ghost hide-mobile" href="/">Pocket Cloud &nearr;</a>
+      </div>
+    </div>
+
+    <nav class="nav-bar" id="desktopNav">
+      <button class="nav-tab active" data-tab="overview" type="button">Home</button>
+      <button class="nav-tab" data-tab="rooms" type="button">Rooms</button>
+      <button class="nav-tab" data-tab="bim" type="button">3D Map</button>
+      <button class="nav-tab" data-tab="cameras" type="button">Cameras</button>
+      <button class="nav-tab" data-tab="energy" type="button">Energy</button>
+      <button class="nav-tab" data-tab="zigbee" type="button">Zigbee</button>
+      <button class="nav-tab" data-tab="wifi" type="button">Wi-Fi</button>
+      <button class="nav-tab" data-tab="ha" type="button">Home Assistant</button>
+      <button class="nav-tab" data-tab="ecosystem" type="button">System</button>
+      <button class="nav-tab" id="deskTabMore" type="button">More &dtrif;</button>
+    </nav>
+  </header>
+
+  <main class="main-wrap" id="appRoot">
+    <div class="card">Loading unified house telemetry...</div>
+  </main>
+
+  <nav class="bottom-nav" id="mobileNav" aria-label="Mobile Navigation">
+    <button class="bnav-btn active" data-tab="overview" type="button">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M3 10.5L12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1v-9.5z"/></svg>
+      <span>Home</span>
+    </button>
+    <button class="bnav-btn" data-tab="rooms" type="button">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+      <span>Rooms</span>
+    </button>
+    <button class="bnav-btn" data-tab="bim" type="button">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M12 2l8.5 4.9v10.2L12 22l-8.5-4.9V6.9L12 2z"/><path d="M12 22V12"/><path d="M20.5 6.9L12 12 3.5 6.9"/></svg>
+      <span>3D Map</span>
+    </button>
+    <button class="bnav-btn" data-tab="cameras" type="button">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
+      <span>Cams</span>
+    </button>
+    <button class="bnav-btn" id="mobTabMore" type="button">
+      <span class="bnav-dot pcu-u-6b99de" id="mobMoreDot"></span>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="18" x2="20" y2="18"/></svg>
+      <span>More</span>
+    </button>
+  </nav>
+
+  <!-- More Navigation & Quick Controls Sheet -->
+  <div class="modal-backdrop sheet-backdrop" id="moreSheet">
+    <div class="sheet-panel">
+      <div class="sheet-handle"></div>
+      <div class="between pcu-u-da12f2">
+        <strong class="pcu-u-96b670">Home Hub Tools &amp; Views</strong>
+        <button class="btn btn-sm btn-ghost" data-close-modal="moreSheet" type="button">Done</button>
+      </div>
+      <div class="sheet-scroll">
+        <div class="sheet-section-lbl">House Views</div>
+        <button class="sheet-row" data-more-tab="energy" type="button">
+          <span>&#x26A1; Energy &amp; Power</span>
+          <span class="small num" id="moreEnergyMeta">—</span>
+        </button>
+        <button class="sheet-row" data-more-tab="zigbee" type="button">
+          <span>&#x1F578;&#xFE0F; Zigbee Mesh</span>
+          <span class="small num" id="moreZigbeeMeta">—</span>
+        </button>
+        <button class="sheet-row" data-more-tab="wifi" type="button">
+          <span>&#x1F4F6; Wi-Fi Mesh &amp; Pipeline</span>
+          <span class="small num" id="moreWifiMeta">—</span>
+        </button>
+        <button class="sheet-row" data-more-tab="ha" type="button">
+          <span>&#x1F3E0; Home Assistant</span>
+          <span class="small num" id="moreHaMeta">—</span>
+        </button>
+        <button class="sheet-row" data-more-tab="ecosystem" type="button">
+          <span>&#x1F6E1;&#xFE0F; System &amp; Health</span>
+          <span class="pill pill-amber pcu-u-6b99de" id="moreEcoBadge"></span>
+        </button>
+        <button class="sheet-row" data-more-tab="feed" type="button">
+          <span>&#x1F4E1; Live Event Feed</span>
+          <span class="small">&rsaquo;</span>
+        </button>
+        <button class="sheet-row" data-more-tab="wall" type="button">
+          <span>&#x1F5A5;&#xFE0F; Wall Kiosk Mode</span>
+          <span class="small">&rsaquo;</span>
+        </button>
+        <div class="sheet-section-lbl">Mapping &amp; Setup Labs</div>
+        <button class="sheet-row" data-more-tab="floorplan" type="button">
+          <span>&#x1F5FA;&#xFE0F; 2D Floor Plan</span>
+          <span class="small">&rsaquo;</span>
+        </button>
+        <button class="sheet-row" data-more-tab="mapper" type="button">
+          <span>&#x1F6B6; RF Walk Mapper</span>
+          <span class="small">&rsaquo;</span>
+        </button>
+        <button class="sheet-row" data-more-tab="tour" type="button">
+          <span>&#x1F3A5; Video Tour Studio</span>
+          <span class="small">&rsaquo;</span>
+        </button>
+        <div class="sheet-section-lbl">Quick Controls</div>
+        <a class="sheet-row" href="./lights">
+          <span>&#x1F4A1; Simple Lights UI</span>
+          <span class="small">&rsaquo;</span>
+        </a>
+        <button class="sheet-row" id="moreLockAll" type="button">
+          <span>&#x1F512; Lock All Doors</span>
+          <span class="small" id="moreLocksMeta">—</span>
+        </button>
+        <button class="sheet-row" id="moreTempToggle" type="button">
+          <span>&#x1F321;&#xFE0F; Temperature Unit</span>
+          <span class="small" id="moreTempMeta">&deg;F</span>
+        </button>
+        <button class="sheet-row" id="moreSettingsBtn" type="button">
+          <span>&#x2699; Connections &amp; Setup</span>
+          <span class="small">&rsaquo;</span>
+        </button>
+        <a class="sheet-row" href="/">
+          <span>Pocket Cloud Cluster</span>
+          <span class="small">&nearr;</span>
+        </a>
+      </div>
+    </div>
+  </div>
+
+  <!-- Room Detail Modal -->
+  <div class="modal-backdrop" id="roomModal">
+    <div class="modal-box" id="roomModalBody"></div>
+  </div>
+
+  <!-- Search Modal -->
+  <div class="modal-backdrop" id="searchModal">
+    <div class="modal-box">
+      <div class="sheet-handle mobile-only"></div>
+      <div class="between pcu-u-761d3a">
+        <strong class="pcu-u-96b670">Search Entire House</strong>
+        <button class="btn btn-sm" data-close-modal="searchModal" type="button">Close</button>
+      </div>
+      <input type="text" id="globalSearchInput" placeholder="Search lights, plugs, rooms, sensors, cameras, HA entities..." aria-label="Search lights, plugs, rooms, sensors, cameras, HA entities..." />
+      <div id="globalSearchResults" class="pcu-u-56f435"></div>
+    </div>
+  </div>
+
+  <!-- Camera Fullscreen Modal -->
+  <div class="modal-backdrop" id="camModal">
+    <div class="modal-box" id="camModalBody"></div>
+  </div>
+
+  <!-- Critical Device Confirm Modal -->
+  <div class="modal-backdrop" id="confirmModal">
+    <div class="modal-box pcu-u-d84af8">
+      <div class="sheet-handle mobile-only"></div>
+      <h3 class="pcu-u-cb90ba">&#x26A0; Confirm Critical Action</h3>
+      <p id="confirmModalText" class="small pcu-u-44c727"></p>
+      <div class="row pcu-u-7e8844">
+        <button class="btn" id="confirmCancelBtn" type="button">Cancel</button>
+        <button class="btn btn-danger" id="confirmProceedBtn" type="button">Proceed Anyway</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Settings / HA Connect Modal -->
+  <div class="modal-backdrop" id="settingsModal">
+    <div class="modal-box pcu-u-765d57">
+      <div class="sheet-handle mobile-only"></div>
+      <div class="between pcu-u-da12f2">
+        <strong class="pcu-u-d874c8">Home Hub Connections &amp; Settings</strong>
+        <button class="btn btn-sm" data-close-modal="settingsModal" type="button">Close</button>
+      </div>
+      <div id="settingsBody"></div>
+    </div>
+  </div>
+
+  <div class="wall-dim-overlay" id="wallDimOverlay" aria-hidden="true"></div>
+
+  <div class="toast-stack" id="toastStack"></div>
+
+  <script src="./shared-ui/dom.js"></script>
+  <script src="rf-scanner.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

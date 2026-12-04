@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover" />
+  <title>Lights — Home Hub</title>
+  <link rel="icon" href="icon.svg" type="image/svg+xml" />
+  <meta name="theme-color" content="#050811" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Lights" />
+  <link rel="stylesheet" href="./shared-ui/tokens.css" />
+  <link rel="stylesheet" href="./lights.css" />
+</head>
+<body>
+  <header class="l-header">
+    <div class="l-header-left">
+      <div class="l-title-row">
+        <span class="l-conn" id="connDot" aria-label="Connection status"></span>
+        <h1 class="l-title">Lights</h1>
+      </div>
+      <div class="l-summary" id="lightsSummary">Loading lights...</div>
+    </div>
+    <div class="l-header-right">
+      <button type="button" class="l-all-off" id="btnAllOff" disabled>All Off</button>
+    </div>
+  </header>
+
+  <nav class="l-floors" id="floorTabs" aria-label="Floors"></nav>
+
+  <main class="l-main" id="roomsRoot" aria-live="polite">
+    <div class="l-empty">Loading rooms...</div>
+  </main>
+
+  <footer class="l-footer">
+    <span class="l-updated" id="lastUpdated">Connecting...</span>
+    <a class="l-hub-link" href="./">Full Home Hub &rarr;</a>
+  </footer>
+
+  <div class="l-drawer-bg" id="roomDrawerBg" aria-hidden="true">
+    <section class="l-drawer" id="roomDrawer" role="dialog" aria-modal="true" aria-labelledby="drawerTitle">
+      <div class="l-drawer-head">
+        <div>
+          <h2 class="l-drawer-title" id="drawerTitle">Room</h2>
+          <div class="l-drawer-sub" id="drawerSub">0 on</div>
+        </div>
+        <button type="button" class="l-close-btn" id="drawerClose" aria-label="Close room lights">Done</button>
+      </div>
+
+      <div class="l-drawer-master">
+        <button type="button" class="l-master-btn is-on" id="drawerAllOn">All On</button>
+        <button type="button" class="l-master-btn is-off" id="drawerAllOff">All Off</button>
+      </div>
+
+      <div class="l-room-bri" id="drawerBriWrap">
+        <div class="l-bri-head">
+          <span class="l-bri-label">Room Brightness</span>
+          <span class="l-bri-val" id="drawerBriVal">100%</span>
+        </div>
+        <input type="range" class="l-slider" id="roomBrightnessSlider" min="1" max="100" value="100" aria-label="Room brightness" />
+        <div class="l-presets" id="roomBriPresets">
+          <button type="button" class="l-preset-btn" data-room-bri="25">25%</button>
+          <button type="button" class="l-preset-btn" data-room-bri="50">50%</button>
+          <button type="button" class="l-preset-btn" data-room-bri="75">75%</button>
+          <button type="button" class="l-preset-btn" data-room-bri="100">100%</button>
+        </div>
+      </div>
+
+      <div class="l-light-list" id="drawerLights"></div>
+    </section>
+  </div>
+
+  <div class="l-toast" id="lightsToast" role="status" aria-live="polite"></div>
+
+  <script src="./shared-ui/dom.js"></script>
+  <script src="./lights.js"></script>
+</body>
+</html>
