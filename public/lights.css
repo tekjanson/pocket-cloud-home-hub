@@ -673,6 +673,32 @@ input {
   cursor: pointer;
 }
 
+.l-ct-btn.is-active {
+  border-color: var(--l-amber);
+  background-color: #78350f;
+  color: #fef3c7;
+}
+
+.l-effect-wrap {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: 8px;
+}
+
+.l-effect-select {
+  min-height: 40px;
+  min-width: 150px;
+  margin-left: 10px;
+  padding: 0 10px;
+  border-radius: 10px;
+  border: 1px solid #334155;
+  background-color: #162033;
+  color: var(--l-text);
+  font-size: 13px;
+  font-weight: 600;
+}
+
 .l-offline-section {
   margin-top: 14px;
   padding-top: 10px;

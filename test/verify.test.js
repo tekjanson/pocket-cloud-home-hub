@@ -16,8 +16,11 @@ const bimEngineMod = require("../lib/bim-engine");
 const meshPokerMod = require("../lib/mesh-poker");
 const googleWifiMod = require("../lib/google-wifi-client");
 const configMod = require("../lib/config");
+const haClientMod = require("../lib/ha-client");
 const { createTourManager } = require("../lib/tour-manager");
-const { createHomeHubApp } = require("../server");
+const { createFrigateClient } = require("../lib/frigate-client");
+const { createCameraPtzClient, extractHostFromProducer } = require("../lib/camera-ptz");
+const { createHomeHubApp, parseColorInput } = require("../server");
 
 function runSyntaxChecks() {
   const appRoot = path.resolve(__dirname, "..");
@@ -27,6 +30,7 @@ function runSyntaxChecks() {
     path.join(appRoot, "lib/mqtt-client.js"),
     path.join(appRoot, "lib/ha-client.js"),
     path.join(appRoot, "lib/frigate-client.js"),
+    path.join(appRoot, "lib/camera-ptz.js"),
     path.join(appRoot, "lib/cluster-client.js"),
     path.join(appRoot, "lib/google-wifi-client.js"),
     path.join(appRoot, "lib/house-model.js"),
@@ -2566,6 +2570,213 @@ async function runConfigSecurityTests() {
   }
 }
 
+async function runHaDeviceSyncAndControlTests() {
+  // 1. parseRegistryPayload enriches devices, entityMeta, and device->entity area inheritance
+  const reg = haClientMod.parseRegistryPayload({
+    floors: [{ id: "downstairs", name: "Downstairs" }],
+    areas: [{ id: "office", name: "Office", floor: "downstairs", entities: [] }],
+    devices: [
+      { id: "dev_govee_1", name: "H610A", manufacturer: "Govee", model: "H610A", areaId: "office", areaName: "Office", integration: "govee_light_local" },
+      { id: "dev_govee_2", name: "H6609", manufacturer: "Govee", model: "H6609", areaId: null, areaName: null, integration: "govee_light_local" },
+      { id: "dev_aosmith", name: "Basement Heat Pump Water Heater", manufacturer: "A.O. Smith", model: "HPTU-50", areaId: null, areaName: null, integration: "aosmith" },
+      { id: "dev_hottub", name: "Hot tub water", manufacturer: "YoLink", model: "YS8004", areaId: "hot_tub", areaName: "Hot Tub", integration: "yolink" },
+    ],
+    entityMap: [
+      ["light.h610a", "dev_govee_1", "govee_light_local"],
+      ["light.h6609", "dev_govee_2", "govee_light_local"],
+      ["light.h6609_2", "dev_govee_2", "govee_light_local"],
+      ["water_heater.ao_smith", "dev_aosmith", "aosmith"],
+      ["sensor.temperature_sensor_temperature", "dev_hottub", "yolink"],
+      ["sensor.temperature_sensor_battery", "dev_hottub", "yolink"],
+    ],
+  });
+  assert.strictEqual(reg.entityMeta.get("light.h610a").manufacturer, "Govee");
+  assert.strictEqual(reg.entityMeta.get("light.h610a").integration, "govee_light_local");
+  assert.strictEqual(reg.entityToArea.get("light.h610a").areaName, "Office");
+  assert.strictEqual(reg.devicesById.get("dev_govee_2").entityIds.length, 2);
+
+  // 2. parseColorInput supports named colors, hex, and RGB arrays
+  assert.deepStrictEqual(parseColorInput({ color: "green" }), [0, 255, 0]);
+  assert.deepStrictEqual(parseColorInput({ color: "#112233" }), [17, 34, 51]);
+  assert.deepStrictEqual(parseColorInput({ rgbColor: [255, 10, 20] }), [255, 10, 20]);
+
+  // 3. buildUnifiedOverview merges HA controllable entities + grouped sensor devices & deduplicates Z2M
+  const haMockSnap = {
+    reachable: true,
+    authenticated: true,
+    hasToken: true,
+    activeUrl: "http://127.0.0.1:8123",
+    areas: reg.areas,
+    integrations: [
+      { domain: "govee_light_local", entityCount: 3, deviceCount: 2 },
+      { domain: "aosmith", entityCount: 1, deviceCount: 1 },
+      { domain: "yolink", entityCount: 2, deviceCount: 1 },
+    ],
+    devices: [
+      { id: "dev_govee_1", name: "H610A", manufacturer: "Govee", model: "H610A", areaId: "office", areaName: "Office", integration: "govee_light_local", entityIds: ["light.h610a"], domains: ["light"], primaryEntityId: "light.h610a", state: "on", online: true },
+      { id: "dev_govee_2", name: "H6609", manufacturer: "Govee", model: "H6609", areaId: null, areaName: null, integration: "govee_light_local", entityIds: ["light.h6609", "light.h6609_2"], domains: ["light"], primaryEntityId: "light.h6609", state: "off", online: true },
+      { id: "dev_aosmith", name: "Basement Heat Pump Water Heater", manufacturer: "A.O. Smith", model: "HPTU-50", areaId: null, areaName: null, integration: "aosmith", entityIds: ["water_heater.ao_smith"], domains: ["water_heater"], primaryEntityId: "water_heater.ao_smith", state: "heat_pump", online: true },
+      { id: "dev_hottub", name: "Hot tub water", manufacturer: "YoLink", model: "YS8004", areaId: "hot_tub", areaName: "Hot Tub", integration: "yolink", entityIds: ["sensor.temperature_sensor_temperature", "sensor.temperature_sensor_battery"], domains: ["sensor"], primaryEntityId: "sensor.temperature_sensor_temperature", state: "59.5", online: true },
+    ],
+    entities: [
+      { entityId: "light.h610a", domain: "light", state: "on", friendlyName: "H610A", attributes: { supported_color_modes: ["color_temp", "rgb"], brightness: 200 }, areaId: "office", areaName: "Office", deviceId: "dev_govee_1", deviceName: "H610A", manufacturer: "Govee", model: "H610A", integration: "govee_light_local" },
+      { entityId: "light.h6609", domain: "light", state: "off", friendlyName: "H6609", attributes: { supported_color_modes: ["color_temp", "rgb"] }, areaId: null, areaName: null, deviceId: "dev_govee_2", deviceName: "H6609", manufacturer: "Govee", model: "H6609", integration: "govee_light_local" },
+      { entityId: "light.h6609_2", domain: "light", state: "on", friendlyName: "H6609", attributes: { supported_color_modes: ["color_temp", "rgb"] }, areaId: null, areaName: null, deviceId: "dev_govee_2", deviceName: "H6609", manufacturer: "Govee", model: "H6609", integration: "govee_light_local" },
+      { entityId: "water_heater.ao_smith", domain: "water_heater", state: "heat_pump", friendlyName: "Basement Heat Pump Water Heater", attributes: { temperature: 120, operation_mode: "heat_pump" }, areaId: null, areaName: null, deviceId: "dev_aosmith", deviceName: "Basement Heat Pump Water Heater", manufacturer: "A.O. Smith", model: "HPTU-50", integration: "aosmith" },
+      { entityId: "sensor.temperature_sensor_temperature", domain: "sensor", state: "59.5", friendlyName: "Hot tub water Temperature", attributes: { device_class: "temperature", unit_of_measurement: "°F" }, areaId: "hot_tub", areaName: "Hot Tub", deviceId: "dev_hottub", deviceName: "Hot tub water", manufacturer: "YoLink", model: "YS8004", integration: "yolink" },
+      { entityId: "sensor.temperature_sensor_battery", domain: "sensor", state: "100", friendlyName: "Hot tub water Battery", attributes: { device_class: "battery", unit_of_measurement: "%" }, areaId: "hot_tub", areaName: "Hot Tub", deviceId: "dev_hottub", deviceName: "Hot tub water", manufacturer: "YoLink", model: "YS8004", integration: "yolink" },
+      { entityId: "light.foyer_light", domain: "light", state: "on", friendlyName: "Foyer light", attributes: { supported_color_modes: ["brightness"] }, areaId: "foyer", areaName: "Foyer", deviceId: "z2m_dup", deviceName: "Foyer light", manufacturer: "Sengled", model: "E11", integration: "mqtt" },
+    ],
+  };
+
+  const ov = houseMod.buildUnifiedOverview({
+    mqtt: {
+      connected: true,
+      devices: [
+        { friendlyName: "Foyer light", ieee: "0xabc", type: "EndDevice", capabilities: { hasLight: true }, state: { state: "ON" } },
+      ],
+      groups: [],
+      activity: [],
+    },
+    ha: haMockSnap,
+    frigate: { reachable: false, cameras: [] },
+    cluster: { reachable: false, summary: {}, nodes: [] },
+    wifi: { reachable: false, pucks: [] },
+    config: { energyRateKwh: 0.16, haUrl: "http://127.0.0.1:8123" },
+  });
+  assert.strictEqual(ov.homeAssistant.devices.length, 4);
+  assert.strictEqual(ov.homeAssistant.sections.waterHeaters.length, 1);
+  const allRoomDevices = ov.house.floors.flatMap((fl) => fl.rooms.flatMap((r) => r.devices));
+  // Foyer light should NOT be duplicated as ha:light.foyer_light
+  assert(!allRoomDevices.some((d) => d.id === "ha:light.foyer_light"), "Z2M device should not be duplicated from HA");
+  assert(allRoomDevices.some((d) => d.id === "ha:light.h610a" && d.manufacturer === "Govee"));
+  assert(allRoomDevices.some((d) => d.id === "ha:light.h6609_2" && d.displayName === "Govee H6609 #2"));
+  assert(allRoomDevices.some((d) => d.id === "ha:water_heater.ao_smith" && d.roomId === "basement"));
+  assert(allRoomDevices.some((d) => d.id === "ha-dev:dev_hottub" && d.manufacturer === "YoLink"));
+
+  // 4. Live HTTP endpoints: /api/entities, /api/ha/devices, /api/control
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "home-hub-ha-ctrl-"));
+  const haCalls = [];
+  const z2mCalls = [];
+  const mockHa = {
+    start() {},
+    stop() {},
+    updateConfig() {},
+    getSnapshot() { return haMockSnap; },
+    getState(eid) {
+      const found = haMockSnap.entities.find((e) => e.entityId === eid);
+      return found ? { entity_id: found.entityId, state: found.state, attributes: { friendly_name: found.friendlyName, ...found.attributes } } : null;
+    },
+    async callService(domain, service, data) {
+      haCalls.push({ domain, service, data });
+      return { ok: true, status: 200, data: [] };
+    },
+  };
+  const mockMqtt = Object.assign(new (require("events"))(), {
+    start() {},
+    stop() {},
+    updateHost() {},
+    getSnapshot() {
+      return {
+        connected: true,
+        devices: [
+          { friendlyName: "Foyer light", ieee: "0xabc", type: "EndDevice", capabilities: { hasLight: true }, state: { state: "ON" } },
+          { friendlyName: "cluster-power", ieee: "0xdef", type: "Router", capabilities: { hasSwitch: true }, state: { state: "ON" } },
+        ],
+        groups: [],
+        activity: [],
+      };
+    },
+    setZ2m(target, payload) {
+      z2mCalls.push({ target, payload });
+      return { ok: true, target, payload };
+    },
+  });
+  const noop = { start() {}, stop() {}, updateConfig() {}, getSnapshot() { return { reachable: false, cameras: [], summary: { onlineNodes: 1, totalNodes: 1 }, nodes: [] }; } };
+
+  const app = createHomeHubApp({
+    port: 0,
+    configPath: path.join(tmpDir, "cfg.json"),
+    floorplanPath: path.join(tmpDir, "fp.json"),
+    toursDir: path.join(tmpDir, "tours"),
+    localTourStorageDir: path.join(tmpDir, "storage"),
+    rfMapPath: path.join(tmpDir, "rf.json"),
+    bimPath: path.join(tmpDir, "bim.json"),
+    keyframesDir: path.join(tmpDir, "kf"),
+    mapsDir: path.join(tmpDir, "maps"),
+    basePath: "/home-hub",
+    skipReplication: true,
+    disableWifiPolling: true,
+    mqttClient: mockMqtt,
+    haClient: mockHa,
+    frigateClient: noop,
+    clusterClient: noop,
+  });
+  const addr = await app.start();
+  try {
+    const base = `http://127.0.0.1:${addr.port}/home-hub`;
+
+    // Search Govee entities across /api/entities & /api/ha/devices
+    const entRes = await fetch(`${base}/api/entities?q=govee`);
+    assert.strictEqual(entRes.status, 200);
+    const entJson = await entRes.json();
+    assert(entJson.items.some((i) => i.entityId === "light.h610a"), "Search ?q=govee finds light.h610a via manufacturer");
+
+    const haDevRes = await fetch(`${base}/api/ha/devices?integration=yolink`);
+    assert.strictEqual(haDevRes.status, 200);
+    const haDevJson = await haDevRes.json();
+    assert.strictEqual(haDevJson.deviceCount, 1);
+    assert.strictEqual(haDevJson.devices[0].name, "Hot tub water");
+
+    // Control Govee strip in green via /api/control
+    const ctrlGreen = await fetch(`${base}/api/control`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ target: "H610A", state: "ON", color: "green", brightnessPct: 80 }),
+    });
+    assert.strictEqual(ctrlGreen.status, 200);
+    const greenJson = await ctrlGreen.json();
+    assert.strictEqual(greenJson.source, "ha");
+    assert.strictEqual(greenJson.target, "light.h610a");
+    assert.strictEqual(haCalls[0].domain, "light");
+    assert.strictEqual(haCalls[0].service, "turn_on");
+    assert.deepStrictEqual(haCalls[0].data.rgb_color, [0, 255, 0]);
+    assert.strictEqual(haCalls[0].data.brightness, 203);
+
+    // Control A.O. Smith water heater temperature via /api/control
+    const ctrlWh = await fetch(`${base}/api/control`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ target: "water_heater.ao_smith", temperature: 125, operationMode: "heat_pump" }),
+    });
+    assert.strictEqual(ctrlWh.status, 200);
+    assert.strictEqual(haCalls[1].domain, "water_heater");
+    assert.strictEqual(haCalls[1].service, "set_temperature");
+    assert.strictEqual(haCalls[1].data.temperature, 125);
+
+    // Control Z2M device via unified /api/control + critical plug guard
+    const ctrlZ2m = await fetch(`${base}/api/control`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ target: "Foyer light", state: "OFF" }),
+    });
+    assert.strictEqual(ctrlZ2m.status, 200);
+    assert.strictEqual(z2mCalls[0].target, "Foyer light");
+
+    const ctrlCrit = await fetch(`${base}/api/control`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ target: "cluster-power", state: "OFF" }),
+    });
+    assert.strictEqual(ctrlCrit.status, 409);
+
+    console.log("[PASS] Home Hub HA registry sync & unified control tests passed");
+  } finally {
+    await app.stop();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   runSyntaxChecks();
   runMqttPacketTests();
@@ -2584,10 +2795,902 @@ async function main() {
   await runGoogleWifiTests();
   await runSseAndMqttSubscriptionTests();
   await runConfigSecurityTests();
+  await runHaDeviceSyncAndControlTests();
+  await runBleLightBridgeTests();
+  await runTuyaLightBridgeTests();
+  await runCameraPtzAndStreamTests();
   console.log("ALL HOME HUB TESTS PASSED");
 }
 
-main().catch((err) => {
+async function runTuyaLightBridgeTests() {
+  const mq = mqttMod.createMqttClient({ nodeId: "test-tuya" });
+  mq.handlePublish(
+    "pocketcloud/v1/tuya-lights/star-projector/availability",
+    "online"
+  );
+  mq.handlePublish(
+    "pocketcloud/v1/tuya-lights/star-projector/state",
+    JSON.stringify({
+      id: "star-projector",
+      name: "The Universe (Star Projector)",
+      roomId: "sitting_room",
+      gwId: "ebc6abc47d69e8bdebblhk",
+      productKey: "testproductkey01",
+      ip: "192.0.2.36",
+      version: "3.3",
+      state: "ON",
+      online: true,
+      tuyaConnected: true,
+      needsLocalKey: false,
+      brightness: 217,
+      brightnessPct: 85,
+      color: { r: 255, g: 40, b: 80 },
+      effect: "candy_cane",
+      effectList: ["candy_cane", "christmas_twinkle", "rainbow_wave", "color_warm", "app_show", "solid"],
+      laser: true,
+      nebula: true,
+      laserBrightness: 90,
+      rotationSpeed: 45,
+      host: "node-hdm",
+    })
+  );
+
+  const snap = mq.getSnapshot();
+  assert.strictEqual(snap.tuyaLights.length, 1);
+  assert.strictEqual(snap.tuyaLights[0].id, "star-projector");
+  assert.strictEqual(snap.tuyaLights[0].availability, "online");
+
+  const haEntities = [
+    {
+      entityId: "light.the_universe_star_projector",
+      domain: "light",
+      state: "on",
+      friendlyName: "The Universe (Star Projector)",
+      integration: "mqtt",
+      areaName: "Sitting Room",
+      attributes: { friendly_name: "The Universe (Star Projector)", brightness: 217 },
+    },
+    {
+      entityId: "light.the_universe",
+      domain: "light",
+      state: "on",
+      friendlyName: "the universe",
+      integration: "mqtt",
+      areaName: "Sitting Room",
+      attributes: { friendly_name: "the universe", brightness: 217 },
+    },
+  ];
+
+  const ov = houseMod.buildUnifiedOverview({
+    mqtt: snap,
+    ha: { reachable: true, authenticated: true, entities: haEntities },
+    frigate: { reachable: false, cameras: [] },
+    cluster: { reachable: false, summary: { onlineNodes: 0, totalNodes: 0 }, nodes: [] },
+    wifi: { reachable: false },
+    config: {},
+  });
+  const sittingRoom = ov.house.floors
+    .flatMap((f) => f.rooms)
+    .find((r) => r.id === "sitting_room");
+  assert(sittingRoom, "Sitting Room exists in overview");
+  const tuyaDev = sittingRoom.devices.find((d) => d.id === "tuya-bridge:star-projector");
+  assert(tuyaDev, "Star Projector placed in sitting_room");
+  assert.strictEqual(tuyaDev.source, "tuya-bridge");
+
+  const lightsPayload = lightsMod.buildLightsPayload(ov, snap);
+  const lightsSr = lightsPayload.floors
+    .flatMap((f) => f.rooms)
+    .find((r) => r.id === "sitting_room");
+  assert(lightsSr, "Sitting Room exists in lights payload");
+  const tuyaLightsInSr = lightsSr.lights.filter((l) => l.name.toLowerCase().includes("universe"));
+  assert.strictEqual(tuyaLightsInSr.length, 1, "HA MQTT Discovery duplicate suppressed");
+  const starProj = tuyaLightsInSr[0];
+  assert.strictEqual(starProj.id, "tuya-bridge:star-projector");
+  assert.strictEqual(starProj.source, "tuya-bridge");
+  assert.strictEqual(starProj.on, true);
+  assert.strictEqual(starProj.laser, true);
+  assert.strictEqual(starProj.nebula, true);
+  assert.strictEqual(starProj.rotationSpeed, 45);
+  assert.strictEqual(starProj.hasLaser, true);
+  assert.strictEqual(starProj.hasNebula, true);
+  assert.strictEqual(starProj.hasRotationSpeed, true);
+
+  // Verify needsLocalKey forces offline status in lights-model cleanly
+  const mqKeyWait = mqttMod.createMqttClient({ nodeId: "test-tuya-wait" });
+  mqKeyWait.handlePublish(
+    "pocketcloud/v1/tuya-lights/star-projector/state",
+    JSON.stringify({
+      id: "star-projector",
+      name: "The Universe (Star Projector)",
+      roomId: "sitting_room",
+      state: "OFF",
+      online: false,
+      tuyaConnected: false,
+      needsLocalKey: true,
+      statusDetail: "Awaiting 16-char Tuya local_key",
+    })
+  );
+  const ovWait = houseMod.buildUnifiedOverview({
+    mqtt: mqKeyWait.getSnapshot(),
+    ha: { reachable: false, authenticated: false, entities: [] },
+    frigate: { reachable: false, cameras: [] },
+    cluster: { reachable: false, summary: { onlineNodes: 0, totalNodes: 0 }, nodes: [] },
+    wifi: { reachable: false },
+    config: {},
+  });
+  const lightsWait = lightsMod.buildLightsPayload(ovWait, mqKeyWait.getSnapshot());
+  const waitLight = lightsWait.floors.flatMap((f) => f.rooms).find((r) => r.id === "sitting_room").lights[0];
+  assert.strictEqual(waitLight.online, false);
+  assert.strictEqual(waitLight.needsLocalKey, true);
+  assert.strictEqual(waitLight.statusDetail, "Awaiting 16-char Tuya local_key");
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "home-hub-tuya-"));
+  const tuyaPublishes = [];
+  const mockMqtt = Object.assign(new (require("events"))(), {
+    start() {},
+    stop() {},
+    updateHost() {},
+    getSnapshot() {
+      return snap;
+    },
+    setZ2m(target, payload) {
+      return { ok: true, target, payload };
+    },
+    setBleLight(target, payload) {
+      return { ok: true, target, payload };
+    },
+    setTuyaLight(target, payload) {
+      tuyaPublishes.push({ target, payload });
+      return { ok: true, topic: `pocketcloud/v1/tuya-lights/${target}/set`, payload };
+    },
+  });
+  const noop = {
+    start() {},
+    stop() {},
+    updateConfig() {},
+    getSnapshot() {
+      return { reachable: false, authenticated: false, entityCount: 0, entities: [], cameras: [], summary: { onlineNodes: 1, totalNodes: 1 }, nodes: [] };
+    },
+  };
+  const app = createHomeHubApp({
+    port: 0,
+    configPath: path.join(tmpDir, "config.json"),
+    floorplanPath: path.join(tmpDir, "fp.json"),
+    toursDir: path.join(tmpDir, "tours"),
+    localTourStorageDir: path.join(tmpDir, "storage"),
+    rfMapPath: path.join(tmpDir, "rf.json"),
+    bimPath: path.join(tmpDir, "bim.json"),
+    keyframesDir: path.join(tmpDir, "kf"),
+    mapsDir: path.join(tmpDir, "maps"),
+    basePath: "/home-hub",
+    skipReplication: true,
+    disableWifiPolling: true,
+    mqttClient: mockMqtt,
+    haClient: noop,
+    frigateClient: noop,
+    clusterClient: noop,
+  });
+  const addr = await app.start();
+  try {
+    const base = `http://127.0.0.1:${addr.port}/home-hub`;
+    const rSingle = await fetch(`${base}/api/lights/control`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        id: "tuya-bridge:star-projector",
+        effect: "frozen_aurora",
+        laser: false,
+        rotationSpeed: 70,
+      }),
+    });
+    assert.strictEqual(rSingle.status, 200);
+    assert.strictEqual(tuyaPublishes[0].target, "star-projector");
+    assert.strictEqual(tuyaPublishes[0].payload.state, "ON");
+    assert.strictEqual(tuyaPublishes[0].payload.effect, "frozen_aurora");
+    assert.strictEqual(tuyaPublishes[0].payload.laser, false);
+    assert.strictEqual(tuyaPublishes[0].payload.rotationSpeed, 70);
+
+    const rUnified = await fetch(`${base}/api/control`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ target: "the universe", state: "ON", effect: "candy_cane" }),
+    });
+    assert.strictEqual(rUnified.status, 200);
+    assert.strictEqual(tuyaPublishes[1].target, "star-projector");
+    assert.strictEqual(tuyaPublishes[1].payload.effect, "candy_cane");
+
+    const rRoom = await fetch(`${base}/api/lights/control`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ roomId: "sitting_room", state: "OFF" }),
+    });
+    assert.strictEqual(rRoom.status, 200);
+    assert.strictEqual(tuyaPublishes[2].target, "star-projector");
+    assert.strictEqual(tuyaPublishes[2].payload.state, "OFF");
+
+    const rGroup = await fetch(`${base}/api/cmd/execute`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        actionId: "home.group.control",
+        params: {
+          group: "holiday_lights",
+          state: "ON",
+          tuyaTargets: ["star-projector"],
+          effect: "christmas_twinkle",
+        },
+      }),
+    });
+    assert.strictEqual(rGroup.status, 200);
+    assert.strictEqual(tuyaPublishes[3].target, "star-projector");
+    assert.strictEqual(tuyaPublishes[3].payload.effect, "christmas_twinkle");
+
+    console.log("[PASS] Home Hub Tuya light bridge & control tests passed");
+  } finally {
+    await app.stop();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+async function runBleLightBridgeTests() {
+  const mq = mqttMod.createMqttClient({ nodeId: "test-ble" });
+  mq.handlePublish(
+    "pocketcloud/v1/ble-lights/christmas-star/availability",
+    "online"
+  );
+  mq.handlePublish(
+    "pocketcloud/v1/ble-lights/christmas-star/state",
+    JSON.stringify({
+      id: "christmas-star",
+      name: "Christmas Star",
+      roomId: "sitting_room",
+      state: "ON",
+      online: true,
+      bleConnected: true,
+      brightness: 204,
+      brightnessPct: 80,
+      color: { r: 255, g: 200, b: 110 },
+      effect: "christmas_twinkle",
+      effectList: ["christmas_twinkle", "candy_cane", "rainbow_wave", "solid"],
+      host: "media-box-1",
+      mac: "02:00:00:00:00:01",
+    })
+  );
+
+  const snap = mq.getSnapshot();
+  assert.strictEqual(snap.bleLights.length, 1);
+  assert.strictEqual(snap.bleLights[0].id, "christmas-star");
+  assert.strictEqual(snap.bleLights[0].availability, "online");
+
+  const ov = houseMod.buildUnifiedOverview({
+    mqtt: snap,
+    ha: { reachable: false, authenticated: false, entities: [] },
+    frigate: { reachable: false, cameras: [] },
+    cluster: { reachable: false, summary: { onlineNodes: 0, totalNodes: 0 }, nodes: [] },
+    wifi: { reachable: false },
+    config: {},
+  });
+  const sittingRoom = ov.house.floors
+    .flatMap((f) => f.rooms)
+    .find((r) => r.id === "sitting_room");
+  assert(sittingRoom, "Sitting Room exists in overview");
+  const starDev = sittingRoom.devices.find((d) => d.id === "ble-bridge:christmas-star");
+  assert(starDev, "Christmas Star placed in sitting_room");
+  assert.strictEqual(starDev.source, "ble-bridge");
+
+  const lightsPayload = lightsMod.buildLightsPayload(ov, snap);
+  const lightsSr = lightsPayload.floors
+    .flatMap((f) => f.rooms)
+    .find((r) => r.id === "sitting_room");
+  assert(lightsSr, "Sitting Room exists in lights payload");
+  const starLight = lightsSr.lights.find((l) => l.id === "ble-bridge:christmas-star");
+  assert(starLight, "Christmas Star mapped into lights payload");
+  assert.strictEqual(starLight.source, "ble-bridge");
+  assert.strictEqual(starLight.on, true);
+  assert.strictEqual(starLight.brightnessPct, 80);
+  assert.strictEqual(starLight.effect, "christmas_twinkle");
+  assert.strictEqual(starLight.hasEffect, true);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "home-hub-ble-"));
+  const blePublishes = [];
+  const mockMqtt = Object.assign(new (require("events"))(), {
+    start() {},
+    stop() {},
+    updateHost() {},
+    getSnapshot() {
+      return snap;
+    },
+    setZ2m(target, payload) {
+      return { ok: true, target, payload };
+    },
+    setBleLight(target, payload) {
+      blePublishes.push({ target, payload });
+      return { ok: true, topic: `pocketcloud/v1/ble-lights/${target}/set`, payload };
+    },
+  });
+  const noop = {
+    start() {},
+    stop() {},
+    updateConfig() {},
+    getSnapshot() {
+      return { reachable: false, authenticated: false, entityCount: 0, entities: [], cameras: [], summary: { onlineNodes: 1, totalNodes: 1 }, nodes: [] };
+    },
+  };
+  const app = createHomeHubApp({
+    port: 0,
+    configPath: path.join(tmpDir, "config.json"),
+    floorplanPath: path.join(tmpDir, "fp.json"),
+    toursDir: path.join(tmpDir, "tours"),
+    localTourStorageDir: path.join(tmpDir, "storage"),
+    rfMapPath: path.join(tmpDir, "rf.json"),
+    bimPath: path.join(tmpDir, "bim.json"),
+    keyframesDir: path.join(tmpDir, "kf"),
+    mapsDir: path.join(tmpDir, "maps"),
+    basePath: "/home-hub",
+    skipReplication: true,
+    disableWifiPolling: true,
+    mqttClient: mockMqtt,
+    haClient: noop,
+    frigateClient: noop,
+    clusterClient: noop,
+  });
+  const addr = await app.start();
+  try {
+    const base = `http://127.0.0.1:${addr.port}/home-hub`;
+    const rSingle = await fetch(`${base}/api/lights/control`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        id: "ble-bridge:christmas-star",
+        effect: "candy_cane",
+        brightnessPct: 65,
+      }),
+    });
+    assert.strictEqual(rSingle.status, 200);
+    assert.strictEqual(blePublishes[0].target, "christmas-star");
+    assert.strictEqual(blePublishes[0].payload.state, "ON");
+    assert.strictEqual(blePublishes[0].payload.effect, "candy_cane");
+    assert.strictEqual(blePublishes[0].payload.brightnessPct, 65);
+
+    const rRoom = await fetch(`${base}/api/lights/control`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ roomId: "sitting_room", state: "OFF" }),
+    });
+    assert.strictEqual(rRoom.status, 200);
+    assert.strictEqual(blePublishes[1].target, "christmas-star");
+    assert.strictEqual(blePublishes[1].payload.state, "OFF");
+
+    const rUnified = await fetch(`${base}/api/control`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ target: "Christmas Star", state: "ON", effect: "rainbow_wave" }),
+    });
+    assert.strictEqual(rUnified.status, 200);
+    assert.strictEqual(blePublishes[2].target, "christmas-star");
+    assert.strictEqual(blePublishes[2].payload.effect, "rainbow_wave");
+
+    console.log("[PASS] Home Hub BLE light bridge & control tests passed");
+  } finally {
+    await app.stop();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+async function runCameraPtzAndStreamTests() {
+  const http = require("http");
+
+  assert.strictEqual(extractHostFromProducer({ remote_addr: "192.0.2.30:554", url: "rtsp://thingino:thingino@192.0.2.30:554/ch0" }), "192.0.2.30");
+  assert.strictEqual(extractHostFromProducer({ url: "rtsp://thingino:thingino@192.0.2.40:554/ch0" }), "192.0.2.40");
+  assert.strictEqual(extractHostFromProducer({ url: "ffmpeg:mj_wyze_full#video=h264" }), null);
+  assert.strictEqual(extractHostFromProducer({ remote_addr: "127.0.0.1:8554" }), null);
+
+  let motorState = { xpos: 1295, ypos: 355, xmax: 2590, ymax: 710, speed: 900, invert: "0", status: "0" };
+  let presets = [{ id: 0, description: "Home", x: 1295, y: 355 }];
+  let nextPresetId = 1;
+  let validCookie = "thingino_session=sess1";
+  let forceExpireOnce = false;
+  const motorCalls = [];
+
+  const mockThingino = http.createServer((req, res) => {
+    const u = new URL(req.url, "http://127.0.0.1");
+    if (u.pathname === "/x/login.cgi" && req.method === "POST") {
+      let raw = "";
+      req.on("data", (c) => { raw += c; });
+      req.on("end", () => {
+        const body = JSON.parse(raw || "{}");
+        if (body.username === "root" && body.password === "thingino") {
+          validCookie = `thingino_session=sess_${Date.now()}`;
+          res.writeHead(200, {
+            "Content-Type": "application/json",
+            "Set-Cookie": `${validCookie}; Path=/; HttpOnly`,
+          });
+          res.end(JSON.stringify({ success: true }));
+        } else {
+          res.writeHead(401, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: { code: 401, message: "Invalid" } }));
+        }
+      });
+      return;
+    }
+
+    if (u.pathname === "/x/json-motor.cgi") {
+      const cookie = String(req.headers.cookie || "");
+      if (forceExpireOnce || !cookie.includes(validCookie)) {
+        forceExpireOnce = false;
+        res.writeHead(401, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "Authentication required" }));
+        return;
+      }
+      const d = u.searchParams.get("d");
+      motorCalls.push({ d, x: u.searchParams.get("x"), y: u.searchParams.get("y"), n: u.searchParams.get("n"), description: u.searchParams.get("description") });
+      res.writeHead(200, { "Content-Type": "application/json" });
+      if (d === "i") {
+        return res.end(JSON.stringify({
+          code: 200,
+          result: "success",
+          message: {
+            status: "0",
+            xpos: String(motorState.xpos),
+            ypos: String(motorState.ypos),
+            xmax: String(motorState.xmax),
+            ymax: String(motorState.ymax),
+            speed: String(motorState.speed),
+            invert: motorState.invert,
+          },
+        }));
+      }
+      if (d === "j") {
+        return res.end(JSON.stringify({
+          code: 200,
+          result: "success",
+          message: {
+            status: "0",
+            xpos: String(motorState.xpos),
+            ypos: String(motorState.ypos),
+            speed: String(motorState.speed),
+            invert: motorState.invert,
+          },
+        }));
+      }
+      if (d === "g") {
+        motorState.xpos = Math.max(0, Math.min(motorState.xmax, motorState.xpos + Number(u.searchParams.get("x") || 0)));
+        motorState.ypos = Math.max(0, Math.min(motorState.ymax, motorState.ypos + Number(u.searchParams.get("y") || 0)));
+        return res.end(JSON.stringify({ code: 200, result: "success" }));
+      }
+      if (d === "h" || d === "x") {
+        motorState.xpos = Math.max(0, Math.min(motorState.xmax, Number(u.searchParams.get("x") || 0)));
+        motorState.ypos = Math.max(0, Math.min(motorState.ymax, Number(u.searchParams.get("y") || 0)));
+        return res.end(JSON.stringify({ code: 200, result: "success" }));
+      }
+      if (d === "s" || d === "r") {
+        return res.end(JSON.stringify({ code: 200, result: "success" }));
+      }
+      if (d === "pg") {
+        return res.end(JSON.stringify({ code: 200, result: "success", message: { presets } }));
+      }
+      if (d === "ps") {
+        const desc = u.searchParams.get("description") || "Saved";
+        presets.push({ id: nextPresetId++, description: desc, x: motorState.xpos, y: motorState.ypos });
+        return res.end(JSON.stringify({ code: 200, result: "success", message: { status: "saved" } }));
+      }
+      if (d === "pr") {
+        const id = Number(u.searchParams.get("n"));
+        const p = presets.find((x) => x.id === id);
+        if (p) {
+          motorState.xpos = p.x;
+          motorState.ypos = p.y;
+        }
+        return res.end(JSON.stringify({ code: 200, result: "success", message: { status: `preset ${id} run` } }));
+      }
+      if (d === "pd") {
+        const id = Number(u.searchParams.get("n"));
+        presets = presets.filter((x) => x.id !== id);
+        return res.end(JSON.stringify({ code: 200, result: "success", message: { status: `preset ${id} deleted` } }));
+      }
+    }
+
+    res.writeHead(404);
+    res.end("not found");
+  });
+
+  await new Promise((resolve) => mockThingino.listen(0, "127.0.0.1", resolve));
+  const thinginoPort = mockThingino.address().port;
+
+  const mockFrigate = http.createServer((req, res) => {
+    const u = new URL(req.url, "http://127.0.0.1");
+    if (u.pathname === "/api/version") {
+      res.writeHead(200, { "Content-Type": "text/plain" });
+      return res.end("0.17.0");
+    }
+    if (u.pathname === "/api/stats") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      return res.end(JSON.stringify({
+        cameras: {
+          wyze_pan_v1: { camera_fps: 5.0, detection_enabled: true },
+          fixed_cam: { camera_fps: 5.0, detection_enabled: true },
+        },
+        detectors: { coral: { inference_speed: 9.2, pid: 100 } },
+      }));
+    }
+    if (u.pathname === "/api/config") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      return res.end(JSON.stringify({
+        cameras: {
+          wyze_pan_v1: { enabled: true, detect: { enabled: true, width: 768, height: 432 } },
+          fixed_cam: { enabled: true, detect: { enabled: true, width: 640, height: 360 } },
+        },
+      }));
+    }
+    if (u.pathname === "/api/go2rtc/streams") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      return res.end(JSON.stringify({
+        wyze_pan_v1: { producers: [{ remote_addr: "127.0.0.1:554", url: "rtsp://thingino:thingino@198.51.100.30:554/ch0" }] },
+        wyze_pan_v1_sub: { producers: [{ remote_addr: "198.51.100.30:554", url: "rtsp://thingino:thingino@198.51.100.30:554/ch1" }] },
+        fixed_cam: { producers: [{ url: "ffmpeg:fixed_cam_full#video=h264" }] },
+      }));
+    }
+    if (u.pathname === "/api/go2rtc/api/stream.mp4") {
+      const src = u.searchParams.get("src");
+      res.writeHead(200, { "Content-Type": 'video/mp4; codecs="avc1.4D4029,mp4a.40.2"' });
+      return res.end(Buffer.from(`MP4:${src}`));
+    }
+    res.writeHead(200, { "Content-Type": "application/json" });
+    return res.end("[]");
+  });
+
+  await new Promise((resolve) => mockFrigate.listen(0, "127.0.0.1", resolve));
+  const frigatePort = mockFrigate.address().port;
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "home-hub-ptz-"));
+  const frClient = createFrigateClient({ url: `http://127.0.0.1:${frigatePort}` });
+  const ptzClient = createCameraPtzClient({
+    frigateClient: frClient,
+    port: thinginoPort,
+    probeUpstream: true,
+  });
+
+  const noop = {
+    start() {},
+    stop() {},
+    updateConfig() {},
+    getSnapshot() {
+      return { reachable: false, authenticated: false, entityCount: 0, entities: [], cameras: [], devices: [], summary: { onlineNodes: 1, totalNodes: 1 }, nodes: [] };
+    },
+  };
+  const app = createHomeHubApp({
+    port: 0,
+    configPath: path.join(tmpDir, "config.json"),
+    floorplanPath: path.join(tmpDir, "fp.json"),
+    toursDir: path.join(tmpDir, "tours"),
+    localTourStorageDir: path.join(tmpDir, "storage"),
+    rfMapPath: path.join(tmpDir, "rf.json"),
+    bimPath: path.join(tmpDir, "bim.json"),
+    keyframesDir: path.join(tmpDir, "kf"),
+    mapsDir: path.join(tmpDir, "maps"),
+    basePath: "/home-hub",
+    skipReplication: true,
+    disableWifiPolling: true,
+    probeUpstream: true,
+    mqttClient: Object.assign(new (require("events"))(), { start() {}, stop() {}, updateHost() {}, getSnapshot: () => ({ connected: false, devices: [] }) }),
+    haClient: noop,
+    frigateClient: frClient,
+    cameraPtzClient: ptzClient,
+    clusterClient: noop,
+  });
+
+  const addr = await app.start();
+  try {
+    await frClient.refresh();
+    // Point probe at 127.0.0.1 mock Thingino server
+    assert.strictEqual(frClient.getCameraSourceHost("wyze_pan_v1"), "198.51.100.30");
+    assert.strictEqual(frClient.getCameraSourceHost("fixed_cam"), null);
+    const probed = await ptzClient.probeCamera("wyze_pan_v1", "127.0.0.1");
+    assert.strictEqual(probed.supported, true);
+    assert.strictEqual(probed.xmax, 2590);
+    assert.strictEqual(probed.ymax, 710);
+    assert.strictEqual(probed.presets.length, 1);
+
+    const frSnap = frClient.getSnapshot();
+    const wyzeCam = frSnap.cameras.find((c) => c.name === "wyze_pan_v1");
+    assert(wyzeCam && wyzeCam.liveStreams.length === 2, "wyze_pan_v1 exposes HD & Sub liveStreams");
+    assert.strictEqual(wyzeCam.streamUrl, "api/frigate/camera/wyze_pan_v1/stream.mp4?src=wyze_pan_v1");
+
+    const base = `http://127.0.0.1:${addr.port}/home-hub`;
+
+    // Overview includes ptz + liveStreams
+    const ovRes = await fetch(`${base}/api/overview`);
+    assert.strictEqual(ovRes.status, 200);
+    const ovJson = await ovRes.json();
+    const ovWyze = ovJson.frigate.cameras.find((c) => c.name === "wyze_pan_v1");
+    assert(ovWyze && ovWyze.ptz && ovWyze.ptz.supported === true);
+    assert.strictEqual(ovWyze.ptz.presets[0].description, "Home");
+
+    // Stream proxy route
+    const stRes = await fetch(`${base}/api/frigate/camera/wyze_pan_v1/stream.mp4?src=wyze_pan_v1_sub`);
+    assert.strictEqual(stRes.status, 200);
+    assert(String(stRes.headers.get("content-type")).includes("video/mp4"));
+    assert.strictEqual(await stRes.text(), "MP4:wyze_pan_v1_sub");
+
+    // PTZ GET status + 401 auto-reauth recovery
+    forceExpireOnce = true;
+    const ptzGetRes = await fetch(`${base}/api/frigate/camera/wyze_pan_v1/ptz`);
+    assert.strictEqual(ptzGetRes.status, 200);
+    const ptzGetJson = await ptzGetRes.json();
+    assert.strictEqual(ptzGetJson.ptz.xpos, 1295);
+
+    // PTZ relative move
+    const moveRes = await fetch(`${base}/api/frigate/camera/wyze_pan_v1/ptz`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "move", dx: 200, dy: -100 }),
+    });
+    assert.strictEqual(moveRes.status, 200);
+    const moveJson = await moveRes.json();
+    assert.strictEqual(moveJson.ptz.xpos, 1495);
+    assert.strictEqual(moveJson.ptz.ypos, 255);
+
+    // PTZ goto with xPct / yPct + clamping
+    const gotoRes = await fetch(`${base}/api/frigate/camera/wyze_pan_v1/ptz`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "goto", xPct: 1.5, yPct: 0.5 }),
+    });
+    assert.strictEqual(gotoRes.status, 200);
+    const gotoJson = await gotoRes.json();
+    assert.strictEqual(gotoJson.ptz.xpos, 2590);
+    assert.strictEqual(gotoJson.ptz.ypos, 355);
+
+    // Save preset, move home, jump to saved preset, delete preset
+    const saveRes = await fetch(`${base}/api/frigate/camera/wyze_pan_v1/ptz`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "preset_save", description: "Doorway" }),
+    });
+    assert.strictEqual(saveRes.status, 200);
+    const saveJson = await saveRes.json();
+    assert.strictEqual(saveJson.ptz.presets.length, 2);
+    const doorwayId = saveJson.ptz.presets[1].id;
+
+    const homeRes = await fetch(`${base}/api/frigate/camera/wyze_pan_v1/ptz`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "home" }),
+    });
+    assert.strictEqual(homeRes.status, 200);
+    assert.strictEqual((await homeRes.json()).ptz.xpos, 1295);
+
+    const goPresetRes = await fetch(`${base}/api/frigate/camera/wyze_pan_v1/ptz`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "preset_go", presetId: doorwayId }),
+    });
+    assert.strictEqual(goPresetRes.status, 200);
+    assert.strictEqual((await goPresetRes.json()).ptz.xpos, 2590);
+
+    const delRes = await fetch(`${base}/api/frigate/camera/wyze_pan_v1/ptz`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "preset_delete", presetId: doorwayId }),
+    });
+    assert.strictEqual(delRes.status, 200);
+    assert.strictEqual((await delRes.json()).ptz.presets.length, 1);
+
+    // Unsupported camera returns 400
+    const badRes = await fetch(`${base}/api/frigate/camera/fixed_cam/ptz`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "home" }),
+    });
+    assert.strictEqual(badRes.status, 400);
+
+    assert(motorCalls.some((c) => c.d === "g" && c.x === "200" && c.y === "-100"));
+    console.log("[PASS] Home Hub Camera PTZ & Live Stream integration tests passed");
+  } finally {
+    await app.stop();
+    await new Promise((r) => mockThingino.close(r));
+    await new Promise((r) => mockFrigate.close(r));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+async function testWyzeBridgeBulbCamLights() {
+  const http = require("http");
+  const { createWyzeBridgeClient } = require("../lib/wyze-bridge-client");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "hh-wyze-test-"));
+  const stateFile = path.join(tmpDir, "wyze-lights.json");
+  const calls = [];
+  const mockWyze = http.createServer((req, res) => {
+    if (req.method === "GET" && req.url === "/api/cameras") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify([
+          {
+            name: "back_foyer_door",
+            nickname: "Back foyer door",
+            model: "HL_BC",
+            model_name: "Bulb Cam",
+            ip: "192.0.2.33",
+            mac: "F0C88B290A28",
+            state: "streaming",
+            stream_ok: true,
+          },
+          {
+            name: "foyer_front_door",
+            nickname: "Foyer front door",
+            model: "HL_BC",
+            model_name: "Bulb Cam",
+            ip: "192.0.2.53",
+            mac: "F0C88B2900B2",
+            state: "streaming",
+            stream_ok: true,
+          },
+          {
+            name: "party_camera",
+            nickname: "party camera",
+            model: "WYZE_CAKP2JFUS",
+            model_name: "V3",
+            state: "streaming",
+            stream_ok: true,
+          },
+        ])
+      );
+      return;
+    }
+    const m = req.url && req.url.match(/^\/api\/cameras\/([^/]+)\/property$/);
+    if (req.method === "POST" && m) {
+      let body = "";
+      req.on("data", (c) => (body += c));
+      req.on("end", () => {
+        const parsed = JSON.parse(body || "{}");
+        calls.push({ cam: decodeURIComponent(m[1]), ...parsed });
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ status: "ok", property: parsed.property, value: parsed.value }));
+      });
+      return;
+    }
+    res.writeHead(404);
+    res.end("{}");
+  });
+  await new Promise((r) => mockWyze.listen(0, "127.0.0.1", r));
+  const wyzeUrl = `http://127.0.0.1:${mockWyze.address().port}`;
+  const wyzeBridgeClient = createWyzeBridgeClient({ url: wyzeUrl, stateFile, pollIntervalMs: 0 });
+  await wyzeBridgeClient.refresh();
+
+  const mockFrigate = {
+    start() {},
+    stop() {},
+    updateConfig() {},
+    getSnapshot: () => ({
+      reachable: true,
+      version: "0.17.0",
+      cameras: [
+        { name: "back_foyer_door", cameraFps: 5.1, detectEnabled: true, snapshotUrl: "api/frigate/camera/back_foyer_door/latest.jpg" },
+        { name: "foyer_front_door", cameraFps: 5.0, detectEnabled: true, snapshotUrl: "api/frigate/camera/foyer_front_door/latest.jpg" },
+      ],
+      detectors: [],
+      events: [],
+      reviews: [],
+    }),
+  };
+
+  const mockMqtt = {
+    on() {},
+    start() {},
+    stop() {},
+    updateHost() {},
+    setZ2m: () => ({ ok: true }),
+    setBleLight: () => ({ ok: true }),
+    setTuyaLight: () => ({ ok: true }),
+    getSnapshot: () => ({
+      connected: true,
+      activeHost: "127.0.0.1",
+      devices: [],
+      groups: [],
+      bleLights: [],
+      tuyaLights: [],
+      activity: [],
+      media: { sessions: [], targets: [], recentProgress: [] },
+      gamepad: { route: null, nodes: [] },
+      clusterApps: [],
+    }),
+  };
+
+  const app = createHomeHubApp({
+    port: 0,
+    configPath: path.join(tmpDir, "config.json"),
+    mqttClient: mockMqtt,
+    frigateClient: mockFrigate,
+    wyzeBridgeClient,
+    skipReplication: true,
+    disableWifiPolling: true,
+    probeUpstream: false,
+    disableMqtt: true,
+    disablePollers: true,
+  });
+
+  try {
+    const addr = await app.start();
+    const base = `http://127.0.0.1:${addr.port}/home-hub`;
+
+    // 1. Overview includes both Bulb Cams (with spotlight metadata) & both lights in foyer
+    const ov = await fetch(`${base}/api/overview`).then((r) => r.json());
+    assert.strictEqual(ov.wyzeBridge.reachable, true);
+    assert.strictEqual(ov.wyzeLights.length, 2);
+    const foyer = ov.house.floors.flatMap((f) => f.rooms).find((r) => r.id === "foyer");
+    assert(foyer, "foyer room missing");
+    assert.strictEqual(foyer.cameras.length, 2);
+    assert(foyer.cameras.every((c) => c.spotlight && c.spotlight.supported === true));
+    assert(foyer.devices.some((d) => d.id === "wyze-bridge:back_foyer_door" && d.name === "Back Foyer Door Light"));
+    assert(foyer.devices.some((d) => d.id === "wyze-bridge:foyer_front_door" && d.name === "Foyer Front Door Light"));
+
+    // 2. Lights API lists both Bulb Cam lights under Foyer & Entry
+    const lightsData = await fetch(`${base}/api/lights`).then((r) => r.json());
+    const foyerLightsRoom = lightsData.floors.flatMap((f) => f.rooms).find((r) => r.id === "foyer");
+    assert(foyerLightsRoom, "foyer missing from /api/lights");
+    assert(foyerLightsRoom.lights.some((l) => l.source === "wyze-bridge" && l.target === "foyer_front_door" && l.online === true));
+    assert(foyerLightsRoom.lights.some((l) => l.source === "wyze-bridge" && l.target === "back_foyer_door" && l.online === true));
+
+    // 3. Direct camera spotlight endpoint toggles ON then OFF
+    const spOn = await fetch(`${base}/api/frigate/camera/foyer_front_door/spotlight`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ state: "ON" }),
+    }).then((r) => r.json());
+    assert.strictEqual(spOn.ok, true);
+    assert.strictEqual(spOn.state, "ON");
+
+    // 4. /api/lights/control single-light toggle works for wyze-bridge
+    const lOff = await fetch(`${base}/api/lights/control`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ source: "wyze-bridge", target: "foyer_front_door", state: "OFF" }),
+    }).then((r) => r.json());
+    assert.strictEqual(lOff.ok, true);
+
+    // 5. /api/control matches friendly alias
+    const dOn = await fetch(`${base}/api/control`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ device: "back foyer light", state: "ON" }),
+    }).then((r) => r.json());
+    assert.strictEqual(dOn.ok, true);
+    assert.strictEqual(dOn.source, "wyze-bridge");
+    assert.strictEqual(dOn.target, "back_foyer_door");
+
+    // 6. /api/lights/control room batch includes wyze-bridge lights
+    const rOff = await fetch(`${base}/api/lights/control`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ roomId: "foyer", state: "OFF" }),
+    }).then((r) => r.json());
+    assert.strictEqual(rOff.ok, true);
+    assert(rOff.results.some((x) => x.source === "wyze-bridge" && x.target === "back_foyer_door"));
+    assert(rOff.results.some((x) => x.source === "wyze-bridge" && x.target === "foyer_front_door"));
+
+    assert(calls.some((c) => c.cam === "foyer_front_door" && c.property === "spotlight" && c.value === "on"));
+    assert(calls.some((c) => c.cam === "foyer_front_door" && c.property === "spotlight" && c.value === "off"));
+    assert(calls.some((c) => c.cam === "back_foyer_door" && c.property === "spotlight" && c.value === "on"));
+    assert(calls.some((c) => c.cam === "back_foyer_door" && c.property === "spotlight" && c.value === "off"));
+
+    // State persisted to disk
+    const persisted = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+    assert.strictEqual(persisted.states.foyer_front_door.state, "OFF");
+    assert.strictEqual(persisted.states.back_foyer_door.state, "OFF");
+    console.log("[PASS] Home Hub Wyze Bridge Bulb Cam spotlight tests passed");
+  } finally {
+    await app.stop();
+    await new Promise((r) => mockWyze.close(r));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+async function runAll() {
+  await main();
+  await testWyzeBridgeBulbCamLights();
+}
+
+runAll().catch((err) => {
   console.error("TEST FAILED:", err);
   process.exit(1);
 });

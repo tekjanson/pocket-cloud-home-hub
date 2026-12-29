@@ -37,10 +37,21 @@
     feedItems: [],
     selectedRoomId: null,
     camModalCam: null,
+    camModalMode: "live",
+    camLayout: localStorage.getItem("hh_cam_layout") || "grid",
+    camPlayMode: localStorage.getItem("hh_cam_play_mode") || "live",
+    camSelectedStream: {},
+    camMuted: {},
+    camSpotlightCam: null,
+    camPtzStep: localStorage.getItem("hh_ptz_step") || "med",
+    camEventFilter: "all",
+    ptzHoldTimer: null,
+    ptzHoldActive: false,
     isInteracting: false,
     pendingConfirm: null,
     sseConnected: false,
     config: null,
+    cmdCatalog: null,
 
     // Floor Plan state
     fpFloor: 1,
@@ -263,6 +274,10 @@
     });
     if (res.status === 409 && res.data && res.data.requiresConfirmation) {
       openConfirmModal(res.data.warning, () => sendZ2mControl(target, payload, true));
+      const modalCard = document.querySelector("#confirmModal .modal-card, #confirmModal .modal");
+      if (modalCard && window.PocketUI && window.PocketUI.motion) {
+        window.PocketUI.motion.pulse(modalCard, "pc-shake-error");
+      }
       return;
     }
     if (res.ok) {
@@ -296,14 +311,24 @@
   }
 
   function closeModal(id) {
-    document.getElementById(id).classList.remove("open");
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.classList.remove("open");
     if (id === "roomModal") state.selectedRoomId = null;
-    if (id === "camModal") state.camModalCam = null;
+    if (id === "camModal") {
+      stopCameraVideos(document.getElementById("camModalBody"));
+      el.querySelector(".modal-box")?.classList.remove("cam-modal-box");
+      state.camModalCam = null;
+      state.camModalMode = "live";
+    }
   }
 
   const MORE_TABS = new Set(["zigbee", "wifi", "energy", "ha", "floorplan", "tour", "mapper", "ecosystem", "feed", "wall"]);
 
   function setTab(tab) {
+    if (state.tab === "cameras" && tab !== "cameras") {
+      stopCameraVideos(document.getElementById("appRoot"));
+    }
     if (state.tab === "bim" && tab !== "bim" && state.bimViewer) {
       try {
         if (typeof state.bimViewer.getCameraPose === "function") {
@@ -724,7 +749,10 @@
         <div class="cam-fallback" style="display:none">Camera stream unavailable</div>
         <div class="cam-overlay">
           <span class="pill pill-green">${esc(featuredCam.cameraFps)} fps</span>
-          <button class="btn btn-sm" data-action="open-cam" data-cam="${esc(featuredCam.name)}">Fullscreen</button>
+          <div class="cam-overlay-chips">
+            ${featuredCam.ptz && featuredCam.ptz.supported ? '<span class="pill pill-sky">PTZ</span>' : ""}
+            <button type="button" class="btn btn-sm" data-action="open-cam" data-cam="${esc(featuredCam.name)}">Live &amp; Controls</button>
+          </div>
         </div>
       </div>` : '<div class="xs" style="margin-bottom:10px">Climate &amp; lighting active (Frigate video stream offline)</div>'}
       <div class="row">
@@ -814,7 +842,32 @@
       </div>`;
     }
 
-    return `${kpis}${scenesHtml}${topRoomsHtml}<div class="featured-grid">${featuredCard}${secCard}${smartCard}</div>${mediaHtml}${gamepadHtml}`;
+    const cmdCatalog = state.cmdCatalog || {};
+    const catalogGroups = Array.isArray(cmdCatalog.groups) ? cmdCatalog.groups : [];
+    const catalogActions = Array.isArray(cmdCatalog.actions) ? cmdCatalog.actions : [];
+    const quickChips = [];
+    for (const g of catalogGroups.slice(0, 4)) {
+      quickChips.push(
+        `<button class="scene-chip" type="button" data-action="cmd-dispatch" data-cmd="home.group.control" data-group="${esc(g.slug || g.id)}" data-state="ON">${esc(g.label || g.id)} ON</button>`,
+        `<button class="scene-chip" type="button" data-action="cmd-dispatch" data-cmd="home.group.control" data-group="${esc(g.slug || g.id)}" data-state="OFF">${esc(g.label || g.id)} OFF</button>`
+      );
+    }
+    for (const act of catalogActions.filter((a) => a && ["sound.speakers.list", "hud.dashboard", "media.status"].includes(a.id)).slice(0, 4)) {
+      quickChips.push(
+        `<button class="scene-chip" type="button" data-action="cmd-dispatch" data-cmd="${esc(act.id)}">${esc(act.title || act.id)}</button>`
+      );
+    }
+    const quickActionsHtml = quickChips.length
+      ? `<div class="card cmd-quick-card">
+          <div class="card-title">
+            <span>&#x26A1; Command Bus Quick Actions</span>
+            <span class="cmd-quick-meta">${esc(String(catalogActions.length))} capabilities</span>
+          </div>
+          <div class="cmd-quick-grid">${quickChips.join("")}</div>
+        </div>`
+      : "";
+
+    return `${kpis}${scenesHtml}${quickActionsHtml}${topRoomsHtml}<div class="featured-grid">${featuredCard}${secCard}${smartCard}</div>${mediaHtml}${gamepadHtml}`;
   }
 
   // ---------------- Floor Plan Tab ----------------
@@ -2379,46 +2432,513 @@
     return `${filterBar}<div id="roomsListWrap">${buildRoomsListHtml(ov)}</div>`;
   }
 
+  function getFrigateCamera(camName) {
+    const cams = state.overview && state.overview.frigate && state.overview.frigate.cameras;
+    if (!Array.isArray(cams)) return null;
+    return cams.find((c) => c.name === camName) || null;
+  }
+
+  function getPtzStepValues() {
+    if (state.camPtzStep === "fine") return { x: 90, y: 50 };
+    if (state.camPtzStep === "wide") return { x: 520, y: 240 };
+    return { x: 240, y: 120 };
+  }
+
+  function stopCameraVideos(container) {
+    if (!container) return;
+    container.querySelectorAll("video[data-cam-video]").forEach((vid) => {
+      try {
+        vid.pause();
+        vid.removeAttribute("src");
+        vid.load();
+      } catch {}
+    });
+  }
+
+  function syncPtzVisuals(container) {
+    const root = container || document;
+    root.querySelectorAll(".ptz-deck[data-ptz-cam]").forEach((deck) => {
+      const camName = deck.getAttribute("data-ptz-cam");
+      const cam = getFrigateCamera(camName);
+      const ptz = cam && cam.ptz;
+      if (!ptz || !ptz.supported) return;
+      const xmax = Number(ptz.xmax) || 1;
+      const ymax = Number(ptz.ymax) || 1;
+      const xpos = Number(ptz.xpos) || 0;
+      const ypos = Number(ptz.ypos) || 0;
+      const xPct = Math.max(0, Math.min(100, (xpos / xmax) * 100));
+      const yPct = Math.max(0, Math.min(100, (1 - ypos / ymax) * 100));
+      const dot = deck.querySelector(".ptz-dot");
+      if (dot) {
+        dot.style.left = `${xPct.toFixed(1)}%`;
+        dot.style.top = `${yPct.toFixed(1)}%`;
+      }
+      const readout = deck.querySelector("[data-ptz-readout]");
+      if (readout) {
+        const panPct = Math.round(xPct);
+        const tiltPct = Math.round(100 - yPct);
+        readout.textContent = `Pan ${panPct}% • Tilt ${tiltPct}% (${xpos}/${xmax}, ${ypos}/${ymax})`;
+      }
+    });
+  }
+
+  function bindCameraMediaHandlers(container) {
+    if (!container) return;
+    container.querySelectorAll("video[data-cam-video]").forEach((vid) => {
+      const camName = vid.getAttribute("data-cam-video");
+      vid.muted = state.camMuted[camName] !== false;
+      if (vid.dataset.bound === "1") return;
+      vid.dataset.bound = "1";
+      vid.addEventListener("error", () => {
+        const frame = vid.closest(".cam-frame");
+        if (!frame || frame.querySelector("img[data-live-cam]")) return;
+        const cam = getFrigateCamera(camName);
+        const snapSrc = `${(cam && cam.snapshotUrl) || `api/frigate/camera/${encodeURIComponent(camName)}/latest.jpg`}?t=${Date.now()}`;
+        const img = document.createElement("img");
+        img.src = snapSrc;
+        img.alt = camName;
+        img.setAttribute("data-live-cam", camName);
+        vid.style.display = "none";
+        frame.insertBefore(img, frame.firstChild);
+        const badge = frame.querySelector(".cam-live-badge");
+        if (badge) {
+          badge.classList.add("snap");
+          badge.innerHTML = '<span class="cam-live-dot"></span><span>SNAP</span>';
+        }
+      });
+    });
+    syncPtzVisuals(container);
+  }
+
+  function applyOptimisticPtzState(camName, ptzObj) {
+    if (!ptzObj) return;
+    const cam = getFrigateCamera(camName);
+    if (cam) {
+      cam.ptz = { ...(cam.ptz || {}), ...ptzObj };
+    }
+    syncPtzVisuals(document);
+  }
+
+  async function refreshPtzFromCamera(camName) {
+    const res = await apiJson(`api/frigate/camera/${encodeURIComponent(camName)}/ptz`);
+    if (res.ok && res.data && res.data.ptz) {
+      applyOptimisticPtzState(camName, res.data.ptz);
+      if (state.camModalCam === camName && state.camModalMode === "live") {
+        const deckWrap = document.querySelector("#camModalBody .ptz-deck");
+        if (deckWrap) {
+          const cam = getFrigateCamera(camName);
+          if (cam) {
+            deckWrap.outerHTML = renderPtzDeckHtml(cam, { compact: false });
+            syncPtzVisuals(document.getElementById("camModalBody"));
+          }
+        }
+      } else if (state.tab === "cameras") {
+        updateCamerasInPlace();
+      }
+    }
+  }
+
+  async function sendPtzCommand(camName, payload, { quiet = false, refreshPresets = false } = {}) {
+    const res = await apiJson(`api/frigate/camera/${encodeURIComponent(camName)}/ptz`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if (res.ok && res.data && res.data.ptz) {
+      applyOptimisticPtzState(camName, res.data.ptz);
+      if (refreshPresets) {
+        const cam = getFrigateCamera(camName);
+        if (cam) {
+          document.querySelectorAll(`.ptz-deck[data-ptz-cam="${CSS.escape(camName)}"] .ptz-presets-row`).forEach((row) => {
+            row.outerHTML = renderPtzPresetsRowHtml(cam);
+          });
+        }
+      }
+      if (!quiet) {
+        const actionLabel = payload.action === "preset_save"
+          ? `Saved preset '${payload.description}'`
+          : payload.action === "preset_delete"
+            ? "Preset deleted"
+            : payload.action === "calibrate"
+              ? "Calibrating pan/tilt endstops..."
+              : `PTZ ${payload.action}`;
+        toast(actionLabel, "ok");
+      }
+    } else if (!quiet) {
+      toast((res.data && res.data.error) || "PTZ command failed", "err");
+    }
+    return res;
+  }
+
+  function renderPtzPresetsRowHtml(cam) {
+    const ptz = (cam && cam.ptz) || {};
+    const presets = Array.isArray(ptz.presets) ? ptz.presets : [];
+    return `<div class="ptz-presets-row">
+      ${presets.map((p) => `<span class="ptz-preset-chip">
+        <button type="button" class="ptz-preset-go" data-action="ptz-preset-go" data-cam="${esc(cam.name)}" data-preset-id="${esc(p.id)}">${esc(p.description)}</button>
+        ${Number(p.id) !== 0 ? `<button type="button" class="ptz-preset-del" title="Delete preset" aria-label="Delete preset ${esc(p.description)}" data-action="ptz-preset-del" data-cam="${esc(cam.name)}" data-preset-id="${esc(p.id)}">&times;</button>` : ""}
+      </span>`).join("")}
+      ${!presets.length ? '<span class="xs">No presets saved yet</span>' : ""}
+    </div>`;
+  }
+
+  function renderPtzDeckHtml(cam, { compact = false } = {}) {
+    const ptz = cam && cam.ptz;
+    if (!ptz || !ptz.supported) return "";
+    const xmax = Number(ptz.xmax) || 2590;
+    const ymax = Number(ptz.ymax) || 710;
+    const xpos = Number(ptz.xpos) || 0;
+    const ypos = Number(ptz.ypos) || 0;
+    const panPct = Math.round((xpos / xmax) * 100);
+    const tiltPct = Math.round((ypos / ymax) * 100);
+    const step = state.camPtzStep;
+
+    return `<div class="ptz-deck ${compact ? "ptz-deck-compact" : ""}" data-ptz-cam="${esc(cam.name)}">
+      <div class="ptz-head">
+        <div>
+          <strong>Pan &amp; Tilt</strong>
+          <div class="xs mono" data-ptz-readout>Pan ${panPct}% &bull; Tilt ${tiltPct}% (${xpos}/${xmax}, ${ypos}/${ymax})</div>
+        </div>
+        <div class="cam-studio-group">
+          <div class="cam-seg" role="group" aria-label="PTZ step size">
+            <button type="button" class="cam-seg-btn ${step === "fine" ? "active" : ""}" data-action="ptz-step" data-step="fine">Fine</button>
+            <button type="button" class="cam-seg-btn ${step === "med" ? "active" : ""}" data-action="ptz-step" data-step="med">Med</button>
+            <button type="button" class="cam-seg-btn ${step === "wide" ? "active" : ""}" data-action="ptz-step" data-step="wide">Wide</button>
+          </div>
+          ${compact ? "" : `<button type="button" class="btn btn-sm" data-action="ptz-cmd" data-cam="${esc(cam.name)}" data-ptz-action="calibrate" title="Home &amp; calibrate motor endstops">Calibrate</button>`}
+        </div>
+      </div>
+      <div class="ptz-controls-split">
+        <div class="ptz-dpad" role="group" aria-label="Directional pan and tilt controls for ${esc(cam.name)}">
+          <span class="ptz-spacer" aria-hidden="true"></span>
+          <button type="button" class="ptz-btn" data-ptz-jog="${esc(cam.name)}" data-dx="0" data-dy="1" aria-label="Tilt up">&#x25B2;</button>
+          <span class="ptz-spacer" aria-hidden="true"></span>
+          <button type="button" class="ptz-btn" data-ptz-jog="${esc(cam.name)}" data-dx="-1" data-dy="0" aria-label="Pan left">&#x25C0;</button>
+          <button type="button" class="ptz-btn ptz-home" data-action="ptz-cmd" data-cam="${esc(cam.name)}" data-ptz-action="home" aria-label="Go to Home position" title="Home / Center">&#x2302;</button>
+          <button type="button" class="ptz-btn" data-ptz-jog="${esc(cam.name)}" data-dx="1" data-dy="0" aria-label="Pan right">&#x25B6;</button>
+          <button type="button" class="ptz-btn ptz-stop" data-action="ptz-cmd" data-cam="${esc(cam.name)}" data-ptz-action="stop" aria-label="Stop motors" title="Stop">&#x25A0;</button>
+          <button type="button" class="ptz-btn" data-ptz-jog="${esc(cam.name)}" data-dx="0" data-dy="-1" aria-label="Tilt down">&#x25BC;</button>
+          <span class="ptz-spacer" aria-hidden="true"></span>
+        </div>
+        <div class="ptz-pad-wrap">
+          <div class="ptz-pad" data-ptz-pad="${esc(cam.name)}" role="button" tabindex="0" aria-label="Click anywhere to aim ${esc(cam.name)} camera">
+            <div class="ptz-dot"></div>
+          </div>
+          <div class="xs">Click radar to aim &bull; Hold arrows to pan/tilt</div>
+        </div>
+      </div>
+      ${renderPtzPresetsRowHtml(cam)}
+      <form class="ptz-save-form" data-ptz-save-form="${esc(cam.name)}">
+        <input type="text" maxlength="40" placeholder="Save current view as preset..." aria-label="Preset view name for ${esc(cam.name)}" />
+        <button type="submit" class="btn btn-sm btn-teal">Save</button>
+      </form>
+    </div>`;
+  }
+
+  function renderCameraStageHtml(cam, { isModal = false } = {}) {
+    const streams = Array.isArray(cam.liveStreams) && cam.liveStreams.length
+      ? cam.liveStreams
+      : [{ label: "HD", stream: cam.name, url: `api/frigate/camera/${encodeURIComponent(cam.name)}/stream.mp4?src=${encodeURIComponent(cam.name)}` }];
+    const selKey = state.camSelectedStream[cam.name];
+    const activeStream = streams.find((s) => s.stream === selKey) || streams[0];
+    const useVideo = isModal || (state.camPlayMode === "live" && cam.cameraFps > 0);
+    const muted = state.camMuted[cam.name] !== false;
+    const snapUrl = `${cam.snapshotUrl}?t=${Math.floor(Date.now() / 3000)}`;
+    const statusClass = cam.cameraFps <= 0 ? "offline" : useVideo ? "" : "snap";
+    const statusText = cam.cameraFps <= 0 ? "OFFLINE" : useVideo ? "LIVE" : "SNAP";
+
+    return `<div class="cam-frame" data-cam-stage="${esc(cam.name)}">
+      ${useVideo
+        ? `<video data-cam-video="${esc(cam.name)}" data-cam-stream="${esc(activeStream.stream)}" autoplay playsinline ${muted ? "muted" : ""} src="${esc(activeStream.url)}"></video>`
+        : `<img src="${esc(snapUrl)}" alt="${esc(cam.name)}" data-live-cam="${esc(cam.name)}" />`}
+      <div class="cam-fallback" style="display:none">
+        <span>Camera stream unavailable</span>
+        <button type="button" class="btn btn-sm" data-action="cam-retry-live" data-cam="${esc(cam.name)}">Retry Live</button>
+      </div>
+      <div class="cam-top-overlay">
+        <div class="cam-overlay-chips">
+          <span class="cam-live-badge ${statusClass}" data-cam-live-badge><span class="cam-live-dot"></span><span>${statusText}</span></span>
+          <span class="pill ${cam.cameraFps > 0 ? "pill-green" : "pill-rose"} num" data-cam-fps>${cam.cameraFps} fps</span>
+        </div>
+        <div class="cam-overlay-chips">
+          ${streams.length > 1 ? streams.map((s) => `<button type="button" class="cam-icon-btn ${s.stream === activeStream.stream ? "active" : ""}" data-action="cam-select-stream" data-cam="${esc(cam.name)}" data-stream="${esc(s.stream)}">${esc(s.label)}</button>`).join("") : ""}
+          ${useVideo ? `<button type="button" class="cam-icon-btn ${muted ? "" : "active"}" data-action="cam-mute" data-cam="${esc(cam.name)}" aria-label="${muted ? "Unmute" : "Mute"} ${esc(cam.name)}">${muted ? "&#x1F507;" : "&#x1F50A;"}</button>` : ""}
+          <a class="cam-icon-btn" href="${esc(cam.snapshotUrl)}?download=1" download="${esc(cam.name)}.jpg" title="Download Snapshot" aria-label="Download snapshot for ${esc(cam.name)}">&#x1F4F7;</a>
+          ${isModal ? "" : `<button type="button" class="cam-icon-btn" data-action="open-cam" data-cam="${esc(cam.name)}">${cam.ptz && cam.ptz.supported ? "Theater &amp; PTZ" : "Theater"}</button>`}
+        </div>
+      </div>
+      <div class="cam-overlay">
+        <span class="pill">${cam.width || "?"}x${cam.height || "?"}</span>
+        <div class="cam-overlay-chips">
+          ${cam.spotlight && cam.spotlight.supported && cam.spotlight.state === "ON" ? '<span class="pill pill-amber" data-cam-light-pill>Light ON</span>' : ""}
+          ${cam.ptz && cam.ptz.supported ? '<span class="pill pill-sky">PTZ Ready</span>' : ""}
+          <span class="pill ${cam.detectEnabled ? "pill-green" : "pill-amber"}" data-cam-detect-pill>Detect: ${cam.detectEnabled ? "ON" : "OFF"}</span>
+        </div>
+      </div>
+    </div>`;
+  }
+
+  function renderCameraControlsBarHtml(cam) {
+    const spot = cam.spotlight && cam.spotlight.supported ? cam.spotlight : null;
+    const spotOn = Boolean(spot && spot.state === "ON");
+    return `<div class="cam-controls-row" data-cam-ctrls="${esc(cam.name)}">
+      <div class="row">
+        ${spot ? `<button type="button" class="btn btn-sm ${spotOn ? "btn-amber" : ""}" data-action="cam-spotlight-toggle" data-cam="${esc(cam.name)}" data-state="${spotOn ? "OFF" : "ON"}">Light: ${spotOn ? "ON" : "OFF"}</button>` : ""}
+        <button type="button" class="btn btn-sm ${cam.detectEnabled ? "btn-teal" : ""}" data-action="frigate-setting" data-cam="${esc(cam.name)}" data-setting="detect" data-enabled="${cam.detectEnabled ? "0" : "1"}">Detect: ${cam.detectEnabled ? "ON" : "OFF"}</button>
+        <button type="button" class="btn btn-sm ${cam.recordEnabled ? "btn-teal" : ""}" data-action="frigate-setting" data-cam="${esc(cam.name)}" data-setting="recordings" data-enabled="${cam.recordEnabled ? "0" : "1"}">Record: ${cam.recordEnabled ? "ON" : "OFF"}</button>
+        <button type="button" class="btn btn-sm ${cam.snapshotsEnabled ? "btn-teal" : ""}" data-action="frigate-setting" data-cam="${esc(cam.name)}" data-setting="snapshots" data-enabled="${cam.snapshotsEnabled ? "0" : "1"}">Snapshots: ${cam.snapshotsEnabled ? "ON" : "OFF"}</button>
+      </div>
+    </div>`;
+  }
+
+  function buildCameraEventsSectionHtml(fr) {
+    if (!fr || !fr.reachable) return "";
+    const allEvents = fr.events || [];
+    const cams = fr.cameras || [];
+    const filtered = state.camEventFilter === "all"
+      ? allEvents
+      : allEvents.filter((e) => e.camera === state.camEventFilter);
+
+    return `<div class="card" id="camEventsCard" style="margin-top:14px">
+      <div class="card-title">
+        <span>Recent Detections &amp; Clips (${filtered.length})</span>
+        <div class="cam-studio-group">
+          <button type="button" class="btn btn-sm ${state.camEventFilter === "all" ? "btn-teal" : ""}" data-action="cam-event-filter" data-cam="all">All</button>
+          ${cams.map((c) => `<button type="button" class="btn btn-sm ${state.camEventFilter === c.name ? "btn-teal" : ""}" data-action="cam-event-filter" data-cam="${esc(c.name)}">${esc(c.name)}</button>`).join("")}
+          <a class="btn btn-sm" href="${esc(fr.activeUrl || "#")}" target="_blank" rel="noopener">Open Frigate UI &nearr;</a>
+        </div>
+      </div>
+      ${filtered.length ? `<div class="rooms-grid">${filtered.map((e) => `<div class="dev-row event-card" data-action="open-event-clip" data-event-id="${esc(e.id)}" role="button" tabindex="0">
+        <div class="between"><strong>${esc(e.label)}${e.subLabel ? ` (${esc(e.subLabel)})` : ""}</strong><span class="xs">${fmtAgo(e.startTime * 1000)}</span></div>
+        <div class="small">${esc(e.camera)} &bull; score ${e.score ? Math.round(e.score * 100) + "%" : "—"}</div>
+        <div class="event-thumb-wrap">
+          <img src="${esc(e.thumbnailUrl)}" alt="event" />
+          <span class="event-play-pill">${e.hasClip ? "&#x25B6; Clip" : "&#x1F50D; View"}</span>
+        </div>
+      </div>`).join("")}</div>` : '<div class="small">No recorded Frigate detection events for this filter yet.</div>'}
+    </div>`;
+  }
+
+  function buildCameraHwCardHtml(fr) {
+    if (!fr || !fr.reachable) return "";
+    return `<div class="card" id="camHwCard" style="margin-top:14px">
+      <div class="card-title">
+        <span>Frigate NVR Engine &amp; Hardware</span>
+        <span class="pill pill-green">v${esc(fr.version)}</span>
+      </div>
+      <div class="row" style="margin-bottom:8px">
+        ${(fr.detectors || []).map((d) => `<span class="pill pill-sky">Detector ${esc(d.name)} (${esc(d.type)}): ${d.inferenceSpeedMs ?? "?"}ms</span>`).join("")}
+        ${(fr.gpuUsages || []).map((g) => `<span class="pill pill-indigo">GPU ${esc(g.name)}: ${esc(g.gpu)}</span>`).join("")}
+        ${fr.systemCpuPct !== null ? `<span class="pill">CPU ${fr.systemCpuPct}% &bull; RAM ${fr.systemMemPct}%</span>` : ""}
+      </div>
+      ${fr.mqttConfig && fr.mqttConfig.host === "mqtt" ? '<div class="diag-item warn"><strong>Frigate MQTT Broker Notice:</strong> Frigate is configured with <code>mqtt.host: "mqtt"</code>, which may point to an inactive Docker container rather than the active Mosquitto broker.</div>' : ""}
+    </div>`;
+  }
+
+  function renderCamModalLive(camName) {
+    const cam = getFrigateCamera(camName);
+    const body = document.getElementById("camModalBody");
+    const box = document.querySelector("#camModal .modal-box");
+    if (!body) return;
+    stopCameraVideos(body);
+    state.camModalCam = camName;
+    state.camModalMode = "live";
+    if (box) box.classList.add("cam-modal-box");
+
+    if (!cam) {
+      body.innerHTML = `
+        <div class="sheet-handle mobile-only"></div>
+        <div class="between" style="margin-bottom:10px"><strong>${esc(camName)} — Live View</strong><button type="button" class="btn btn-sm" data-close-modal="camModal">Close</button></div>
+        <div class="cam-frame"><img id="camModalImg" src="api/frigate/camera/${encodeURIComponent(camName)}/latest.jpg?t=${Date.now()}" alt="${esc(camName)}" /></div>`;
+      return;
+    }
+
+    const hasPtz = Boolean(cam.ptz && cam.ptz.supported);
+    const renderPtzBadgeHtml = (supported) => (supported ? '<span class="pill pill-sky">PTZ + Presets</span>' : "");
+    body.innerHTML = `
+      <div class="sheet-handle mobile-only"></div>
+      <div class="between" style="margin-bottom:10px">
+        <div class="cam-studio-group">
+          <strong>${esc(cam.name)} — Theater View</strong>
+          ${renderPtzBadgeHtml(hasPtz)}
+          <span class="pill ${cam.cameraFps > 0 ? "pill-green" : "pill-rose"} num" data-cam-fps>${Number(cam.cameraFps) || 0} fps</span>
+        </div>
+        <button type="button" class="btn btn-sm" data-close-modal="camModal">Close</button>
+      </div>
+      <div class="cam-theater-grid ${hasPtz ? "" : "no-ptz"}">
+        <div class="cam-card">
+          ${renderCameraStageHtml(cam, { isModal: true })}
+          ${renderCameraControlsBarHtml(cam)}
+        </div>
+        ${hasPtz ? renderPtzDeckHtml(cam, { compact: false }) : ""}
+      </div>`;
+    bindCameraMediaHandlers(body);
+    if (hasPtz) {
+      refreshPtzFromCamera(camName).catch(() => {});
+    }
+  }
+
+  function renderCamModalEvent(eventId) {
+    const fr = state.overview && state.overview.frigate;
+    const ev = fr && Array.isArray(fr.events) ? fr.events.find((x) => x.id === eventId) : null;
+    const body = document.getElementById("camModalBody");
+    const box = document.querySelector("#camModal .modal-box");
+    if (!body || !ev) return;
+    stopCameraVideos(body);
+    state.camModalCam = ev.camera;
+    state.camModalMode = "event";
+    if (box) box.classList.add("cam-modal-box");
+
+    body.innerHTML = `
+      <div class="sheet-handle mobile-only"></div>
+      <div class="between" style="margin-bottom:10px">
+        <div class="cam-studio-group">
+          <strong>${esc(ev.camera)} — ${esc(ev.label)}</strong>
+          <span class="pill pill-sky">${fmtAgo(ev.startTime * 1000)}</span>
+          ${ev.score ? `<span class="pill pill-green">${Math.round(ev.score * 100)}%</span>` : ""}
+        </div>
+        <div class="cam-studio-group">
+          <button type="button" class="btn btn-sm btn-teal" data-action="open-cam" data-cam="${esc(ev.camera)}">Back to Live</button>
+          <button type="button" class="btn btn-sm" data-close-modal="camModal">Close</button>
+        </div>
+      </div>
+      <div class="cam-frame">
+        ${ev.hasClip && ev.clipUrl
+          ? `<video controls autoplay playsinline src="${esc(ev.clipUrl)}" poster="${esc(ev.snapshotUrl || ev.thumbnailUrl)}"></video>`
+          : `<img src="${esc(ev.snapshotUrl || ev.thumbnailUrl)}" alt="${esc(ev.label)}" />`}
+      </div>`;
+  }
+
+  function camerasDeckSignature(fr) {
+    const cams = (fr && fr.cameras) || [];
+    return `${state.camLayout}:${state.camPlayMode}:${state.camSpotlightCam || ""}:${cams.map((c) => c.name).join(",")}:${fr && fr.reachable ? 1 : 0}`;
+  }
+
+  function updateCamerasInPlace() {
+    const ov = state.overview;
+    const fr = (ov && ov.frigate) || {};
+    const deck = document.getElementById("camerasDeck");
+    if (!deck) return false;
+    if (deck.getAttribute("data-cam-sig") !== camerasDeckSignature(fr)) return false;
+
+    for (const cam of fr.cameras || []) {
+      const card = deck.querySelector(`[data-cam-card="${CSS.escape(cam.name)}"]`);
+      if (card) {
+        const fpsEl = card.querySelector("[data-cam-fps]");
+        if (fpsEl) {
+          fpsEl.textContent = `${cam.cameraFps} fps`;
+          fpsEl.className = `pill ${cam.cameraFps > 0 ? "pill-green" : "pill-rose"} num`;
+        }
+        const detPill = card.querySelector("[data-cam-detect-pill]");
+        if (detPill) {
+          detPill.textContent = `Detect: ${cam.detectEnabled ? "ON" : "OFF"}`;
+          detPill.className = `pill ${cam.detectEnabled ? "pill-green" : "pill-amber"}`;
+        }
+        const ctrls = card.querySelector("[data-cam-ctrls]");
+        if (ctrls) {
+          ctrls.outerHTML = renderCameraControlsBarHtml(cam);
+        }
+      }
+    }
+    syncPtzVisuals(deck);
+    const hw = document.getElementById("camHwCard");
+    if (hw) hw.outerHTML = buildCameraHwCardHtml(fr);
+    const ev = document.getElementById("camEventsCard");
+    if (ev) ev.outerHTML = buildCameraEventsSectionHtml(fr);
+    return true;
+  }
+
   function renderCameras() {
     const ov = state.overview;
     const fr = ov.frigate || {};
+    const frCams = fr.cameras || [];
     const haCams = (ov.homeAssistant && ov.homeAssistant.sections && ov.homeAssistant.sections.cameras) || [];
 
-    const camCards = [];
-    if (fr.reachable) {
-      for (const cam of fr.cameras || []) {
-        const snap = `${cam.snapshotUrl}?t=${Math.floor(Date.now() / 3000)}`;
-        camCards.push(`<div class="card">
-          <div class="between" style="margin-bottom:8px">
-            <div>
+    if (!state.camSpotlightCam || !frCams.some((c) => c.name === state.camSpotlightCam)) {
+      const ptzFirst = frCams.find((c) => c.ptz && c.ptz.supported);
+      state.camSpotlightCam = (ptzFirst && ptzFirst.name) || (frCams[0] && frCams[0].name) || null;
+    }
+
+    const ptzCount = frCams.filter((c) => c.ptz && c.ptz.supported).length;
+    const toolbar = `<div class="cam-studio-bar">
+      <div class="cam-studio-group">
+        <strong>Camera Studio</strong>
+        <span class="pill ${fr.reachable ? "pill-green" : "pill-rose"}">${frCams.length} Frigate</span>
+        ${ptzCount ? `<span class="pill pill-sky">${ptzCount} PTZ</span>` : ""}
+      </div>
+      <div class="cam-studio-group">
+        <div class="cam-seg" role="group" aria-label="Camera layout mode">
+          <button type="button" class="cam-seg-btn ${state.camLayout === "grid" ? "active" : ""}" data-action="cam-layout" data-layout="grid">Grid</button>
+          <button type="button" class="cam-seg-btn ${state.camLayout === "spotlight" ? "active" : ""}" data-action="cam-layout" data-layout="spotlight">Spotlight</button>
+        </div>
+        <div class="cam-seg" role="group" aria-label="Camera stream mode">
+          <button type="button" class="cam-seg-btn ${state.camPlayMode === "live" ? "active" : ""}" data-action="cam-play-mode" data-mode="live">Live Video</button>
+          <button type="button" class="cam-seg-btn ${state.camPlayMode === "snap" ? "active" : ""}" data-action="cam-play-mode" data-mode="snap">Snapshots</button>
+        </div>
+        ${fr.reachable ? `<a class="btn btn-sm" href="${esc(fr.activeUrl || "#")}" target="_blank" rel="noopener">Frigate &nearr;</a>` : ""}
+      </div>
+    </div>`;
+
+    let frHtml = "";
+    if (fr.reachable && frCams.length) {
+      if (state.camLayout === "spotlight") {
+        const spotCam = frCams.find((c) => c.name === state.camSpotlightCam) || frCams[0];
+        const hasPtz = Boolean(spotCam.ptz && spotCam.ptz.supported);
+        const stripHtml = frCams.length > 1
+          ? `<div class="cam-filmstrip">${frCams.map((c) => `<button type="button" class="cam-thumb-card ${c.name === spotCam.name ? "active" : ""}" data-action="cam-spotlight" data-cam="${esc(c.name)}">
+              <div class="between" style="margin-bottom:6px">
+                <strong>${esc(c.name)}</strong>
+                <span class="pill ${c.cameraFps > 0 ? "pill-green" : "pill-rose"} num">${c.cameraFps} fps</span>
+              </div>
+              <div class="cam-frame">
+                <img src="${esc(c.snapshotUrl)}?t=${Math.floor(Date.now() / 4000)}" alt="${esc(c.name)}" data-live-cam="${esc(c.name)}" />
+                ${c.ptz && c.ptz.supported ? '<div class="cam-overlay"><span class="pill pill-sky">PTZ</span></div>' : ""}
+              </div>
+            </button>`).join("")}</div>`
+          : "";
+
+        frHtml = `<div class="card" data-cam-card="${esc(spotCam.name)}">
+          <div class="between" style="margin-bottom:10px">
+            <div class="cam-studio-group">
+              <strong>${esc(spotCam.name)}</strong>
+              <span class="pill pill-sky">Spotlight</span>
+              ${hasPtz ? '<span class="pill pill-green">Pan &amp; Tilt</span>' : ""}
+            </div>
+            <button type="button" class="btn btn-sm" data-action="open-cam" data-cam="${esc(spotCam.name)}">Theater Mode</button>
+          </div>
+          <div class="cam-spotlight-stage ${hasPtz ? "" : "no-ptz"}">
+            <div class="cam-card">
+              ${renderCameraStageHtml(spotCam)}
+              ${renderCameraControlsBarHtml(spotCam)}
+            </div>
+            ${hasPtz ? renderPtzDeckHtml(spotCam, { compact: false }) : ""}
+          </div>
+          ${stripHtml}
+        </div>`;
+      } else {
+        const cards = frCams.map((cam) => `<div class="card cam-card" data-cam-card="${esc(cam.name)}">
+          <div class="between">
+            <div class="cam-studio-group">
               <strong>${esc(cam.name)}</strong>
               <span class="pill pill-sky">Frigate</span>
-              <span class="pill ${cam.cameraFps > 0 ? "pill-green" : "pill-rose"} num">${cam.cameraFps} fps</span>
+              ${cam.ptz && cam.ptz.supported ? '<span class="pill pill-green">PTZ</span>' : ""}
             </div>
-            <button class="btn btn-sm" data-action="open-cam" data-cam="${esc(cam.name)}">Expand</button>
+            <button type="button" class="btn btn-sm" data-action="open-cam" data-cam="${esc(cam.name)}">${cam.ptz && cam.ptz.supported ? "Theater &amp; PTZ" : "Expand"}</button>
           </div>
-          <div class="cam-frame" style="margin-bottom:10px">
-            <img src="${esc(snap)}" alt="${esc(cam.name)}" data-live-cam="${esc(cam.name)}" onerror="this.style.display='none';this.nextElementSibling.style.display='flex'" />
-            <div class="cam-fallback" style="display:none">Camera stream unavailable</div>
-            <div class="cam-overlay">
-              <span class="pill">${cam.width || "?"}x${cam.height || "?"}</span>
-              <span class="pill ${cam.detectEnabled ? "pill-green" : "pill-amber"}">Detect: ${cam.detectEnabled ? "ON" : "OFF"}</span>
-            </div>
-          </div>
-          <div class="row">
-            <button class="btn btn-sm ${cam.detectEnabled ? "btn-teal" : ""}" data-action="frigate-setting" data-cam="${esc(cam.name)}" data-setting="detect" data-enabled="${cam.detectEnabled ? "0" : "1"}">Detect: ${cam.detectEnabled ? "ON" : "OFF"}</button>
-            <button class="btn btn-sm ${cam.recordEnabled ? "btn-teal" : ""}" data-action="frigate-setting" data-cam="${esc(cam.name)}" data-setting="recordings" data-enabled="${cam.recordEnabled ? "0" : "1"}">Record: ${cam.recordEnabled ? "ON" : "OFF"}</button>
-            <button class="btn btn-sm ${cam.snapshotsEnabled ? "btn-teal" : ""}" data-action="frigate-setting" data-cam="${esc(cam.name)}" data-setting="snapshots" data-enabled="${cam.snapshotsEnabled ? "0" : "1"}">Snapshots: ${cam.snapshotsEnabled ? "ON" : "OFF"}</button>
-          </div>
+          ${renderCameraStageHtml(cam)}
+          ${renderCameraControlsBarHtml(cam)}
+          ${renderPtzDeckHtml(cam, { compact: true })}
         </div>`);
+        frHtml = `<div class="cam-grid">${cards.join("")}</div>`;
       }
     }
 
-    const frCamNames = (fr.cameras || []).map((c) => String(c.name || "").toLowerCase()).filter(Boolean);
+    const frCamNames = frCams.map((c) => String(c.name || "").toLowerCase()).filter(Boolean);
+    const haCards = [];
     for (const hc of haCams) {
       if (fr.reachable && frCamNames.some((n) => hc.entityId.toLowerCase().includes(n))) continue;
       const isAvail = String(hc.state || "").toLowerCase() !== "unavailable";
-      camCards.push(`<div class="card">
+      haCards.push(`<div class="card">
         <div class="between" style="margin-bottom:8px">
           <div><strong>${esc(hc.friendlyName)}</strong> <span class="pill pill-indigo">Home Assistant</span></div>
           <span class="pill ${isAvail ? "pill-green" : "pill-rose"}">${esc(hc.state)}</span>
@@ -2435,33 +2955,10 @@
       ? `<div class="card" style="margin-bottom:14px;border-color:rgba(245,158,11,0.45)"><div class="between"><div><strong>Frigate NVR is Offline</strong><div class="xs">Local Coral NVR streams at <code>${esc(fr.activeUrl || "127.0.0.1:5000")}</code> are currently unreachable. Home Assistant cameras are shown below.</div></div><span class="pill pill-amber">Offline</span></div></div>`
       : "";
 
-    const hwCard = fr.reachable ? `<div class="card" style="margin-top:14px">
-      <div class="card-title">
-        <span>Frigate NVR Engine &amp; Hardware</span>
-        <span class="pill pill-green">v${esc(fr.version)}</span>
-      </div>
-      <div class="row" style="margin-bottom:8px">
-        ${(fr.detectors || []).map((d) => `<span class="pill pill-sky">Detector ${esc(d.name)} (${esc(d.type)}): ${d.inferenceSpeedMs ?? "?"}ms</span>`).join("")}
-        ${(fr.gpuUsages || []).map((g) => `<span class="pill pill-indigo">GPU ${esc(g.name)}: ${esc(g.gpu)}</span>`).join("")}
-        ${fr.systemCpuPct !== null ? `<span class="pill">CPU ${fr.systemCpuPct}% • RAM ${fr.systemMemPct}%</span>` : ""}
-      </div>
-      ${fr.mqttConfig && fr.mqttConfig.host === "mqtt" ? '<div class="diag-item warn"><strong>Frigate MQTT Broker Notice:</strong> Frigate is configured with <code>mqtt.host: "mqtt"</code>, which may point to an inactive Docker container rather than the active Mosquitto broker.</div>' : ""}
-    </div>` : "";
+    const haGrid = haCards.length ? `<div class="two-col" style="margin-top:14px">${haCards.join("")}</div>` : "";
+    const emptyState = !frHtml && !haCards.length ? '<div class="card">No cameras online.</div>' : "";
 
-    const events = fr.events || [];
-    const eventsCard = fr.reachable ? `<div class="card" style="margin-top:14px">
-      <div class="card-title">
-        <span>Recent Detections &amp; Events (${events.length})</span>
-        <a class="btn btn-sm" href="${esc(fr.activeUrl || "#")}" target="_blank" rel="noopener">Open Frigate UI &nearr;</a>
-      </div>
-      ${events.length ? `<div class="rooms-grid">${events.map((e) => `<div class="dev-row">
-        <div class="between"><strong>${esc(e.label)}</strong><span class="xs">${fmtAgo(e.startTime * 1000)}</span></div>
-        <div class="small">${esc(e.camera)} • score ${e.score ? Math.round(e.score * 100) + "%" : "—"}</div>
-        <img src="${esc(e.thumbnailUrl)}" alt="event" style="width:100%;border-radius:8px;margin-top:6px" />
-      </div>`).join("")}</div>` : '<div class="small">No recorded Frigate detection events yet.</div>'}
-    </div>` : "";
-
-    return `${offlineNotice}<div class="two-col">${camCards.join("") || '<div class="card">No cameras online.</div>'}</div>${hwCard}${eventsCard}`;
+    return `<div id="camerasDeck" data-cam-sig="${esc(camerasDeckSignature(fr))}">${toolbar}${offlineNotice}${frHtml}${haGrid}${emptyState}${buildCameraHwCardHtml(fr)}${buildCameraEventsSectionHtml(fr)}</div>`;
   }
 
   function buildZigbeeRowsHtml(ov) {
@@ -2833,33 +3330,30 @@
     }
 
     const sec = ha.sections || {};
+    const devicesList = Array.isArray(ha.devices) ? ha.devices : [];
     const tabs = [
+      ["devices", `Devices (${devicesList.length})`],
       ["climate", `Climate (${(sec.climate || []).length})`],
+      ["waterHeaters", `Water Heaters (${(sec.waterHeaters || []).length})`],
       ["vehicles", `Vehicles (${(sec.vehicles || []).length})`],
       ["printer3d", `3D Printer (${(sec.printer3d || []).length})`],
       ["appliances", `Appliances (${(sec.appliances || []).length})`],
       ["mediaPlayers", `Media (${(sec.mediaPlayers || []).length})`],
       ["lights", `Lights (${(sec.lights || []).length})`],
       ["switches", `Switches (${(sec.switches || []).length})`],
+      ["fans", `Fans (${(sec.fans || []).length})`],
+      ["covers", `Covers (${(sec.covers || []).length})`],
+      ["vacuums", `Vacuums (${(sec.vacuums || []).length})`],
       ["automations", `Automations (${(sec.automations || []).length})`],
       ["scenes", `Scenes/Scripts (${(sec.scenes || []).length + (sec.scripts || []).length})`],
       ["todos", `Lists (${(sec.todos || []).length})`],
       ["sensors", `Sensors (${(sec.sensors || []).length})`],
     ];
 
-    let list = sec[state.haDomainFilter] || [];
-    if (state.haDomainFilter === "scenes") {
-      list = [...(sec.scenes || []), ...(sec.scripts || [])];
-    }
-    const q = state.haSearch.trim().toLowerCase();
-    if (q) {
-      list = list.filter((e) => `${e.friendlyName} ${e.entityId} ${e.state}`.toLowerCase().includes(q));
-    }
-
     const filterHtml = `<div class="card" style="margin-bottom:14px">
       <div class="between">
-        <div class="row h-scroll-row">${tabs.map(([k, lbl]) => `<button class="btn btn-sm ${state.haDomainFilter === k ? "btn-primary" : ""}" data-ha-dom="${esc(k)}">${esc(lbl)}</button>`).join("")}</div>
-        <input type="text" id="haSearchInput" class="filter-search" placeholder="Search HA entities..." value="${esc(state.haSearch)}" />
+        <div class="row h-scroll-row">${tabs.map(([k, lbl]) => `<button type="button" class="btn btn-sm ${state.haDomainFilter === k ? "btn-primary" : ""}" data-ha-dom="${esc(k)}">${esc(lbl)}</button>`).join("")}</div>
+        <input type="text" id="haSearchInput" class="filter-search" aria-label="Search Home Assistant entities and devices" placeholder="Search HA devices, brands, entities..." value="${esc(state.haSearch)}" />
       </div>
     </div>`;
 
@@ -2869,29 +3363,68 @@
   function buildHaListHtml(ov) {
     const ha = (ov && ov.homeAssistant) || {};
     const sec = ha.sections || {};
+    const q = state.haSearch.trim().toLowerCase();
+
+    if (state.haDomainFilter === "devices") {
+      let devList = Array.isArray(ha.devices) ? ha.devices : [];
+      if (q) {
+        devList = devList.filter((d) => `${d.displayName || ""} ${d.name || ""} ${d.manufacturer || ""} ${d.model || ""} ${d.integration || ""} ${d.areaName || ""} ${(d.entityIds || []).join(" ")}`.toLowerCase().includes(q));
+      }
+      return devList.slice(0, 150).map((d) => {
+        const meta = [d.manufacturer, d.model, d.integration ? `ha:${d.integration}` : "", d.areaName || d.roomId].filter(Boolean).join(" • ");
+        const eid = d.primaryEntityId || "";
+        const dom = eid.includes(".") ? eid.split(".")[0] : "";
+        let actionBtn = "";
+        if (["light", "switch", "fan", "humidifier", "water_heater"].includes(dom)) {
+          const isOn = String(d.state && d.state.state || "").toLowerCase() === "on";
+          actionBtn = `<button type="button" class="btn btn-sm ${isOn ? "btn-amber" : "btn-teal"}" data-action="ha-toggle" data-domain="${esc(dom)}" data-entity="${esc(eid)}" data-state="${esc(isOn ? "on" : "off")}">${isOn ? "Turn OFF" : "Turn ON"}</button>`;
+        } else if (dom === "media_player") {
+          actionBtn = `<button type="button" class="btn btn-sm" data-action="ha-media" data-entity="${esc(eid)}">Play/Pause</button>`;
+        }
+        return `<div class="dev-row">
+          <div class="between">
+            <div>
+              <strong>${esc(d.displayName || d.name)}</strong>
+              <div class="xs mono">${esc(meta || eid)}</div>
+            </div>
+            <div class="row">
+              <span class="pill ${d.online ? "pill-green" : "pill-amber"}">${esc(d.state && d.state.state ? String(d.state.state) : (d.online ? "online" : "offline"))}</span>
+              ${actionBtn}
+            </div>
+          </div>
+        </div>`;
+      }).join("") || '<div class="card">No matching Home Assistant devices.</div>';
+    }
+
     let list = sec[state.haDomainFilter] || [];
     if (state.haDomainFilter === "scenes") {
       list = [...(sec.scenes || []), ...(sec.scripts || [])];
     }
-    const q = state.haSearch.trim().toLowerCase();
     if (q) {
-      list = list.filter((e) => `${e.friendlyName} ${e.entityId} ${e.state}`.toLowerCase().includes(q));
+      list = list.filter((e) => `${e.friendlyName || ""} ${e.entityId || ""} ${e.deviceName || ""} ${e.manufacturer || ""} ${e.model || ""} ${e.integration || ""} ${e.areaName || ""} ${e.state || ""}`.toLowerCase().includes(q));
     }
     return list.slice(0, 150).map((e) => {
       let actionBtn = "";
-      if (["light", "switch", "automation"].includes(e.domain)) {
+      if (["light", "switch", "automation", "fan", "humidifier", "water_heater", "input_boolean"].includes(e.domain)) {
         const isOn = e.state === "on";
-        actionBtn = `<button class="btn btn-sm ${isOn ? "btn-amber" : "btn-teal"}" data-action="ha-toggle" data-domain="${esc(e.domain)}" data-entity="${esc(e.entityId)}" data-state="${esc(e.state)}">${isOn ? "Turn OFF" : "Turn ON"}</button>`;
+        actionBtn = `<button type="button" class="btn btn-sm ${isOn ? "btn-amber" : "btn-teal"}" data-action="ha-toggle" data-domain="${esc(e.domain)}" data-entity="${esc(e.entityId)}" data-state="${esc(e.state)}">${isOn ? "Turn OFF" : "Turn ON"}</button>`;
       } else if (e.domain === "scene" || e.domain === "script") {
-        actionBtn = `<button class="btn btn-sm btn-primary" data-action="ha-activate" data-domain="${esc(e.domain)}" data-entity="${esc(e.entityId)}">Run</button>`;
+        actionBtn = `<button type="button" class="btn btn-sm btn-primary" data-action="ha-activate" data-domain="${esc(e.domain)}" data-entity="${esc(e.entityId)}">Run</button>`;
       } else if (e.domain === "media_player") {
-        actionBtn = `<button class="btn btn-sm" data-action="ha-media" data-entity="${esc(e.entityId)}">Play/Pause</button>`;
+        actionBtn = `<button type="button" class="btn btn-sm" data-action="ha-media" data-entity="${esc(e.entityId)}">Play/Pause</button>`;
+      } else if (e.domain === "lock") {
+        const isLocked = String(e.state || "").toLowerCase() === "locked";
+        actionBtn = `<button type="button" class="btn btn-sm ${isLocked ? "btn-amber" : "btn-teal"}" data-action="ha-lock" data-entity="${esc(e.entityId)}" data-locked="${isLocked ? "1" : "0"}">${isLocked ? "Unlock" : "Lock"}</button>`;
+      } else if (e.domain === "cover") {
+        const isOpen = String(e.state || "").toLowerCase() === "open";
+        actionBtn = `<button type="button" class="btn btn-sm" data-action="ha-cover" data-entity="${esc(e.entityId)}" data-open="${isOpen ? "1" : "0"}">${isOpen ? "Close" : "Open"}</button>`;
       }
+      const subParts = [e.entityId, e.manufacturer, e.model, e.integration ? `ha:${e.integration}` : "", e.areaName].filter(Boolean);
       return `<div class="dev-row">
         <div class="between">
           <div>
             <strong>${esc(e.friendlyName)}</strong>
-            <div class="xs mono">${esc(e.entityId)}${e.areaName ? ` • ${esc(e.areaName)}` : ""}</div>
+            <div class="xs mono">${esc(subParts.join(" • "))}</div>
           </div>
           <div class="row">
             <span class="pill num">${esc(e.state)} ${esc(e.attributes?.unit_of_measurement || "")}</span>
@@ -3180,7 +3713,13 @@
       }
     }
     else if (state.tab === "rooms") root.innerHTML = renderRooms();
-    else if (state.tab === "cameras") root.innerHTML = renderCameras();
+    else if (state.tab === "cameras") {
+      if (force || !updateCamerasInPlace()) {
+        stopCameraVideos(root);
+        root.innerHTML = renderCameras();
+        bindCameraMediaHandlers(root);
+      }
+    }
     else if (state.tab === "zigbee") root.innerHTML = renderZigbee();
     else if (state.tab === "wifi") root.innerHTML = renderWifi();
     else if (state.tab === "energy") root.innerHTML = renderEnergy();
@@ -3229,6 +3768,14 @@
       }
     }
     box.innerHTML = `<div class="dev-list">${matches.slice(0, 35).join("") || '<div class="small">No matches found.</div>'}</div>`;
+  }
+
+  async function refreshCmdCatalog() {
+    const res = await apiJson("api/cmd/catalog");
+    if (res.ok && res.data && res.data.ok) {
+      state.cmdCatalog = res.data;
+      if (state.tab === "overview") render();
+    }
   }
 
   async function refreshOverview() {
@@ -3758,11 +4305,7 @@
             await sendZ2mControl(ld.id, { state: "LOCK" });
           }
         } else if (ld.category === "camera" && ld.source === "frigate") {
-          state.camModalCam = ld.id;
-          document.getElementById("camModalBody").innerHTML = `
-            <div class="sheet-handle mobile-only"></div>
-            <div class="between" style="margin-bottom:10px"><strong>${esc(ld.name)} — Live View</strong><button class="btn btn-sm" data-close-modal="camModal">Close</button></div>
-            <div class="cam-frame"><img id="camModalImg" src="api/frigate/camera/${encodeURIComponent(ld.id)}/latest.jpg?t=${Date.now()}" alt="${esc(ld.name)}" /></div>`;
+          renderCamModalLive(ld.id);
           document.getElementById("camModal").classList.add("open");
         }
       }
@@ -4670,6 +5213,7 @@
         if (res.ok) {
           toast(`Google WiFi action '${wifiAction}' sent`, "ok");
           refreshOverview();
+  refreshCmdCatalog();
         } else {
           toast(res.data?.error || `Cloud action '${wifiAction}' failed`, "err");
         }
@@ -4681,11 +5225,17 @@
       const entity = actEl.getAttribute("data-entity");
       const curState = actEl.getAttribute("data-state");
       const next = curState === "ON" ? "OFF" : "ON";
-      if (source === "ha" && entity) {
-        const dom = entity.split(".")[0];
-        await sendHaService(dom, next === "ON" ? "turn_on" : "turn_off", { entity_id: entity });
-      } else {
-        await sendZ2mControl(target, { state: next });
+      const row = actEl.closest(".dev-row, .scene-chip");
+      if (row) row.classList.add("is-optimistic");
+      try {
+        if (source === "ha" && entity) {
+          const dom = entity.split(".")[0];
+          await sendHaService(dom, next === "ON" ? "turn_on" : "turn_off", { entity_id: entity });
+        } else {
+          await sendZ2mControl(target, { state: next });
+        }
+      } finally {
+        if (row) row.classList.remove("is-optimistic");
       }
     } else if (action === "z2m-on" || action === "z2m-off") {
       const target = actEl.getAttribute("data-target");
@@ -4711,6 +5261,26 @@
     } else if (action === "lock-all") {
       const res = await apiJson("api/z2m/lock-all", { method: "POST" });
       toast(res.ok ? "Lock command sent to all 3 doors" : "Failed locking doors", res.ok ? "ok" : "err");
+    } else if (action === "cmd-dispatch") {
+      const actionId = actEl.getAttribute("data-cmd");
+      const group = actEl.getAttribute("data-group");
+      const cmdState = actEl.getAttribute("data-state");
+      const params = {};
+      if (group) params.group = group;
+      if (cmdState) params.state = cmdState;
+      const runCmd = async (confirmCritical = false) => {
+        const res = await apiJson("api/cmd/dispatch", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ actionId, params, options: { confirmCritical } }),
+        });
+        if (res.status === 409 && res.data && res.data.requiresConfirmation) {
+          openConfirmModal(res.data.warning || "Confirm critical command?", () => runCmd(true));
+          return;
+        }
+        toast(res.ok ? (res.data?.summary || `${actionId} completed`) : (res.data?.error || `${actionId} failed`), res.ok ? "ok" : "err");
+      };
+      await runCmd(false);
     } else if (action === "permit-join") {
       const enabled = actEl.getAttribute("data-enabled") === "1";
       const res = await apiJson("api/z2m/permit-join", {
@@ -4721,13 +5291,126 @@
       toast(res.ok ? `Permit join ${enabled ? "enabled (60s)" : "disabled"}` : "Failed permit join", res.ok ? "ok" : "err");
     } else if (action === "open-cam") {
       const cam = actEl.getAttribute("data-cam");
-      state.camModalCam = cam;
-      document.getElementById("camModalBody").innerHTML = `
-        <div class="sheet-handle mobile-only"></div>
-        <div class="between" style="margin-bottom:10px"><strong>${esc(cam)} — Live View</strong><button class="btn btn-sm" data-close-modal="camModal">Close</button></div>
-        <div class="cam-frame"><img id="camModalImg" src="api/frigate/camera/${encodeURIComponent(cam)}/latest.jpg?t=${Date.now()}" alt="${esc(cam)}" onerror="this.style.display='none';this.nextElementSibling.style.display='flex'" /><div class="cam-fallback" style="display:none">Camera stream unavailable</div></div>
-      `;
+      renderCamModalLive(cam);
       document.getElementById("camModal").classList.add("open");
+    } else if (action === "open-event-clip") {
+      const eventId = actEl.getAttribute("data-event-id");
+      renderCamModalEvent(eventId);
+      document.getElementById("camModal").classList.add("open");
+    } else if (action === "cam-layout") {
+      state.camLayout = actEl.getAttribute("data-layout") || "grid";
+      localStorage.setItem("hh_cam_layout", state.camLayout);
+      render(true);
+    } else if (action === "cam-play-mode") {
+      state.camPlayMode = actEl.getAttribute("data-mode") || "live";
+      localStorage.setItem("hh_cam_play_mode", state.camPlayMode);
+      render(true);
+    } else if (action === "cam-spotlight") {
+      state.camSpotlightCam = actEl.getAttribute("data-cam");
+      render(true);
+    } else if (action === "cam-select-stream") {
+      const cam = actEl.getAttribute("data-cam");
+      const stream = actEl.getAttribute("data-stream");
+      if (cam && stream) {
+        state.camSelectedStream[cam] = stream;
+        if (state.camModalCam === cam && state.camModalMode === "live" && document.getElementById("camModal")?.classList.contains("open")) {
+          renderCamModalLive(cam);
+        } else {
+          render(true);
+        }
+      }
+    } else if (action === "cam-mute") {
+      const cam = actEl.getAttribute("data-cam");
+      const nextMuted = !(state.camMuted[cam] !== false);
+      state.camMuted[cam] = nextMuted;
+      document.querySelectorAll(`video[data-cam-video="${CSS.escape(cam)}"]`).forEach((v) => {
+        v.muted = nextMuted;
+        if (!nextMuted && v.paused) v.play().catch(() => {});
+      });
+      document.querySelectorAll(`button[data-action="cam-mute"][data-cam="${CSS.escape(cam)}"]`).forEach((b) => {
+        b.classList.toggle("active", !nextMuted);
+        b.innerHTML = nextMuted ? "&#x1F507;" : "&#x1F50A;";
+        b.setAttribute("aria-label", `${nextMuted ? "Unmute" : "Mute"} ${cam}`);
+      });
+    } else if (action === "cam-retry-live") {
+      const cam = actEl.getAttribute("data-cam");
+      if (state.camModalCam === cam && state.camModalMode === "live" && document.getElementById("camModal")?.classList.contains("open")) {
+        renderCamModalLive(cam);
+      } else {
+        render(true);
+      }
+    } else if (action === "cam-event-filter") {
+      state.camEventFilter = actEl.getAttribute("data-cam") || "all";
+      const evEl = document.getElementById("camEventsCard");
+      if (evEl && state.overview && state.overview.frigate) {
+        evEl.outerHTML = buildCameraEventsSectionHtml(state.overview.frigate);
+      } else {
+        render(true);
+      }
+    } else if (action === "ptz-step") {
+      state.camPtzStep = actEl.getAttribute("data-step") || "med";
+      localStorage.setItem("hh_ptz_step", state.camPtzStep);
+      document.querySelectorAll('[data-action="ptz-step"]').forEach((b) => {
+        b.classList.toggle("active", b.getAttribute("data-step") === state.camPtzStep);
+      });
+    } else if (action === "ptz-cmd") {
+      const cam = actEl.getAttribute("data-cam");
+      const ptzAction = actEl.getAttribute("data-ptz-action");
+      await sendPtzCommand(cam, { action: ptzAction });
+    } else if (action === "ptz-preset-go") {
+      const cam = actEl.getAttribute("data-cam");
+      const presetId = parseInt(actEl.getAttribute("data-preset-id"), 10);
+      await sendPtzCommand(cam, { action: "preset_go", presetId });
+    } else if (action === "ptz-preset-del") {
+      const cam = actEl.getAttribute("data-cam");
+      const presetId = parseInt(actEl.getAttribute("data-preset-id"), 10);
+      await sendPtzCommand(cam, { action: "preset_delete", presetId }, { refreshPresets: true });
+    } else if (action === "cam-spotlight-toggle") {
+      const cam = actEl.getAttribute("data-cam");
+      const nextState = actEl.getAttribute("data-state") || "TOGGLE";
+      const prevText = actEl.textContent;
+      actEl.disabled = true;
+      actEl.textContent = "Light: ...";
+      try {
+        const res = await apiJson(`api/frigate/camera/${encodeURIComponent(cam)}/spotlight`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ state: nextState }),
+        });
+        if (res.ok && res.data && res.data.state) {
+          const isOn = res.data.state === "ON";
+          const cObj = getFrigateCamera(cam);
+          if (cObj && cObj.spotlight) cObj.spotlight.state = res.data.state;
+          actEl.setAttribute("data-state", isOn ? "OFF" : "ON");
+          actEl.textContent = `Light: ${res.data.state}`;
+          actEl.classList.toggle("btn-amber", isOn);
+          document.querySelectorAll(`[data-cam-ctrls="${CSS.escape(cam)}"]`).forEach((ctrlRow) => {
+            const card = ctrlRow.closest(".cam-card, .cam-spotlight-stage, .modal-body, .card");
+            if (!card) return;
+            const chips = card.querySelector(".cam-overlay-chips");
+            if (!chips) return;
+            const existing = chips.querySelector("[data-cam-light-pill]");
+            if (isOn && !existing) {
+              const pill = document.createElement("span");
+              pill.className = "pill pill-amber";
+              pill.setAttribute("data-cam-light-pill", "");
+              pill.textContent = "Light ON";
+              chips.prepend(pill);
+            } else if (!isOn && existing) {
+              existing.remove();
+            }
+          });
+          toast(`${cam} light -> ${res.data.state}`, "ok");
+        } else {
+          actEl.textContent = prevText;
+          toast((res.data && res.data.error) || "Failed to toggle camera light", "err");
+        }
+      } catch (err) {
+        actEl.textContent = prevText;
+        toast((err && err.message) || "Failed to toggle camera light", "err");
+      } finally {
+        actEl.disabled = false;
+      }
     } else if (action === "frigate-setting") {
       const cam = actEl.getAttribute("data-cam");
       const setting = actEl.getAttribute("data-setting");
@@ -4748,6 +5431,16 @@
       });
     } else if (action === "ha-media") {
       await sendHaService("media_player", "media_play_pause", {
+        entity_id: actEl.getAttribute("data-entity"),
+      });
+    } else if (action === "ha-lock") {
+      const isLocked = actEl.getAttribute("data-locked") === "1";
+      await sendHaService("lock", isLocked ? "unlock" : "lock", {
+        entity_id: actEl.getAttribute("data-entity"),
+      });
+    } else if (action === "ha-cover") {
+      const isOpen = actEl.getAttribute("data-open") === "1";
+      await sendHaService("cover", isOpen ? "close_cover" : "open_cover", {
         entity_id: actEl.getAttribute("data-entity"),
       });
     } else if (action === "media-cmd") {
@@ -5047,6 +5740,7 @@
         closeModal("settingsModal");
         toast("Settings saved & synced across cluster!", "ok");
         refreshOverview();
+  refreshCmdCatalog();
       } else {
         toast(res.data.error || "Failed saving config", "err");
       }
@@ -5061,13 +5755,85 @@
       if (res.ok) {
         toast("Home Assistant linked & synced across cluster!", "ok");
         refreshOverview();
+  refreshCmdCatalog();
       } else {
         toast(res.data.error || "Token rejected by Home Assistant", "err");
       }
     }
   });
 
+  // PTZ Hold-to-Pan/Tilt, Radar Aim Pad, and Preset Save
+  function stopPtzHold(camName, sendStopCmd = false) {
+    if (state.ptzHoldTimer) {
+      clearInterval(state.ptzHoldTimer);
+      state.ptzHoldTimer = null;
+    }
+    document.querySelectorAll(".ptz-btn.pressing").forEach((b) => b.classList.remove("pressing"));
+    const wasHeld = state.ptzHoldActive;
+    state.ptzHoldActive = false;
+    if (wasHeld && sendStopCmd && camName) {
+      sendPtzCommand(camName, { action: "stop" }, { quiet: true }).catch(() => {});
+    }
+  }
+
+  document.addEventListener("pointerdown", (e) => {
+    const jogBtn = e.target.closest("[data-ptz-jog]");
+    if (!jogBtn) return;
+    e.preventDefault();
+    const camName = jogBtn.getAttribute("data-ptz-jog");
+    const dxSign = parseInt(jogBtn.getAttribute("data-dx") || "0", 10);
+    const dySign = parseInt(jogBtn.getAttribute("data-dy") || "0", 10);
+    const step = getPtzStepValues();
+    const dx = dxSign * step.x;
+    const dy = dySign * step.y;
+    stopPtzHold(null, false);
+    jogBtn.classList.add("pressing");
+    let holdTicks = 0;
+    sendPtzCommand(camName, { action: "move", dx, dy }, { quiet: true }).catch(() => {});
+    state.ptzHoldTimer = setInterval(() => {
+      holdTicks++;
+      state.ptzHoldActive = true;
+      sendPtzCommand(camName, { action: "move", dx, dy }, { quiet: true }).catch(() => {});
+      if (holdTicks >= 15) stopPtzHold(camName, true);
+    }, 320);
+  });
+
+  ["pointerup", "pointercancel", "pointerleave"].forEach((evName) => {
+    document.addEventListener(evName, (e) => {
+      if (!state.ptzHoldTimer) return;
+      if (evName === "pointerleave" && !e.target.closest?.("[data-ptz-jog]")) return;
+      const pressing = document.querySelector(".ptz-btn.pressing");
+      const camName = pressing ? pressing.getAttribute("data-ptz-jog") : null;
+      stopPtzHold(camName, true);
+    });
+  });
+
+  document.addEventListener("click", (e) => {
+    const pad = e.target.closest("[data-ptz-pad]");
+    if (!pad) return;
+    const camName = pad.getAttribute("data-ptz-pad");
+    const rect = pad.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    const xPct = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    const yPct = Math.max(0, Math.min(1, 1 - (e.clientY - rect.top) / rect.height));
+    sendPtzCommand(camName, { action: "goto", xPct, yPct }, { quiet: true }).catch(() => {});
+  });
+
+  document.addEventListener("submit", async (e) => {
+    const form = e.target.closest("[data-ptz-save-form]");
+    if (!form) return;
+    e.preventDefault();
+    const camName = form.getAttribute("data-ptz-save-form");
+    const input = form.querySelector("input");
+    const desc = input ? input.value.trim() : "";
+    if (!desc) return toast("Enter a preset name first", "err");
+    const res = await sendPtzCommand(camName, { action: "preset_save", description: desc }, { refreshPresets: true });
+    if (res.ok && input) input.value = "";
+  });
+
   document.addEventListener("keydown", (e) => {
+    const activeTag = document.activeElement && document.activeElement.tagName;
+    const isTyping = ["INPUT", "TEXTAREA", "SELECT"].includes(activeTag);
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
       e.preventDefault();
       document.getElementById("btnSearch").click();
@@ -5076,6 +5842,32 @@
     } else if (e.key === "Enter" && document.activeElement) {
       if (["roomSearchInput", "z2mSearchInput", "haSearchInput", "feedSearchInput", "fpUnplacedSearchInput"].includes(document.activeElement.id)) {
         render(true);
+      }
+    } else if (!isTyping && (document.getElementById("camModal")?.classList.contains("open") && state.camModalMode === "live" && state.camModalCam || (state.tab === "cameras" && state.camLayout === "spotlight" && state.camSpotlightCam))) {
+      const activeCamName = (document.getElementById("camModal")?.classList.contains("open") && state.camModalCam) || state.camSpotlightCam;
+      const activeCam = getFrigateCamera(activeCamName);
+      if (activeCam && activeCam.ptz && activeCam.ptz.supported) {
+        const step = getPtzStepValues();
+        const k = e.key.toLowerCase();
+        if (k === "arrowleft" || k === "a") {
+          e.preventDefault();
+          sendPtzCommand(activeCamName, { action: "move", dx: -step.x, dy: 0 }, { quiet: true });
+        } else if (k === "arrowright" || k === "d") {
+          e.preventDefault();
+          sendPtzCommand(activeCamName, { action: "move", dx: step.x, dy: 0 }, { quiet: true });
+        } else if (k === "arrowup" || k === "w") {
+          e.preventDefault();
+          sendPtzCommand(activeCamName, { action: "move", dx: 0, dy: step.y }, { quiet: true });
+        } else if (k === "arrowdown" || k === "s") {
+          e.preventDefault();
+          sendPtzCommand(activeCamName, { action: "move", dx: 0, dy: -step.y }, { quiet: true });
+        } else if (k === "h") {
+          e.preventDefault();
+          sendPtzCommand(activeCamName, { action: "home" });
+        } else if (e.key === " ") {
+          e.preventDefault();
+          sendPtzCommand(activeCamName, { action: "stop" }, { quiet: true });
+        }
       }
     }
   });
@@ -5099,6 +5891,7 @@
   }, 12000);
 
   refreshOverview();
+  refreshCmdCatalog();
   refreshFloorplan();
   refreshRfMap();
   refreshBim();

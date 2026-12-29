@@ -1,7 +1,7 @@
 {
   "name": "home-hub",
   "displayName": "Home Hub",
-  "version": "1.3.30",
+  "version": "1.3.36",
   "description": "Unified Smart Home Overlay — Home Assistant, Zigbee2MQTT, Frigate NVR, Node-RED & Pocket Cloud Telemetry",
   "port": 3100,
   "basePath": "/home-hub",
@@ -12,7 +12,9 @@
   "sharedLibs": [
     "event-bus",
     "app-kit",
-    "ui-kit"
+    "ui-kit",
+    "command-bus",
+    "context-router"
   ],
   "defaultRole": "web",
   "icon": "HH",

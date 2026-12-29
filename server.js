@@ -7,6 +7,8 @@ const crypto = require("crypto");
 const zlib = require("zlib");
 const { loadShared } = require("./lib/shared-loader");
 const appKit = loadShared("app-kit");
+const eventBus = loadShared("event-bus");
+const commandBus = loadShared("command-bus");
 const acceptsGzip = appKit.acceptsGzip;
 
 const {
@@ -19,6 +21,8 @@ const {
 const { createMqttClient } = require("./lib/mqtt-client");
 const { createHaClient } = require("./lib/ha-client");
 const { createFrigateClient } = require("./lib/frigate-client");
+const { createWyzeBridgeClient } = require("./lib/wyze-bridge-client");
+const { createCameraPtzClient } = require("./lib/camera-ptz");
 const { createClusterClient } = require("./lib/cluster-client");
 const { createGoogleWifiClient } = require("./lib/google-wifi-client");
 const {
@@ -26,6 +30,7 @@ const {
   ROOMS,
   DOOR_LOCK_NAMES,
   isCriticalDevice,
+  resolveRoomIdForName,
   buildUnifiedOverview,
 } = require("./lib/house-model");
 const { buildLightsPayload, pctToBrightness } = require("./lib/lights-model");
@@ -100,6 +105,361 @@ const ROOM_Z2M_GROUPS = {
   dining_room: ["dining room overhead lights"],
   sitting_room: ["sitting room over head lights"],
 };
+
+const NAMED_RGB_COLORS = {
+  red: [255, 0, 0],
+  green: [0, 255, 0],
+  blue: [0, 0, 255],
+  white: [255, 255, 255],
+  "warm white": [255, 223, 180],
+  "cool white": [225, 240, 255],
+  yellow: [255, 255, 0],
+  gold: [255, 215, 0],
+  amber: [255, 191, 0],
+  orange: [255, 128, 0],
+  purple: [160, 32, 240],
+  violet: [148, 0, 211],
+  pink: [255, 105, 180],
+  magenta: [255, 0, 255],
+  cyan: [0, 255, 255],
+  teal: [0, 128, 128],
+  lime: [50, 205, 50],
+  indigo: [75, 0, 130],
+  coral: [255, 127, 80],
+  aqua: [0, 255, 255],
+};
+
+function parseColorInput({ color, rgbColor, colorName } = {}) {
+  const candidate = Array.isArray(rgbColor) ? rgbColor : color !== undefined ? color : colorName;
+  if (candidate === undefined || candidate === null || candidate === "") return null;
+  if (Array.isArray(candidate) && candidate.length >= 3) {
+    const rgb = candidate.slice(0, 3).map((n) => Math.max(0, Math.min(255, Math.round(Number(n)))));
+    return rgb.every((n) => Number.isFinite(n)) ? rgb : null;
+  }
+  if (typeof candidate === "object" && candidate !== null) {
+    if (Number.isFinite(Number(candidate.r)) && Number.isFinite(Number(candidate.g)) && Number.isFinite(Number(candidate.b))) {
+      return [
+        Math.max(0, Math.min(255, Math.round(Number(candidate.r)))),
+        Math.max(0, Math.min(255, Math.round(Number(candidate.g)))),
+        Math.max(0, Math.min(255, Math.round(Number(candidate.b)))),
+      ];
+    }
+  }
+  const s = String(candidate).trim().toLowerCase();
+  if (!s) return null;
+  if (NAMED_RGB_COLORS[s]) return [...NAMED_RGB_COLORS[s]];
+  const hex = s.match(/^#?([0-9a-f]{6})$/i);
+  if (hex) {
+    const v = hex[1];
+    return [parseInt(v.slice(0, 2), 16), parseInt(v.slice(2, 4), 16), parseInt(v.slice(4, 6), 16)];
+  }
+  const parts = s.match(/^(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})$/);
+  if (parts) {
+    return [1, 2, 3].map((idx) => Math.max(0, Math.min(255, parseInt(parts[idx], 10))));
+  }
+  return null;
+}
+
+function findWyzeLightMatch(wyzeSnap, rawTarget, requestedSource = "") {
+  const looksLikeHaEntityId = /^[a-z0-9_]+\.[a-z0-9_]+$/i.test(String(rawTarget || "").replace(/^ha:/i, ""));
+  if (
+    requestedSource === "ha" ||
+    requestedSource === "z2m" ||
+    requestedSource === "ble-bridge" ||
+    requestedSource === "tuya-bridge" ||
+    String(rawTarget || "").startsWith("ha:") ||
+    looksLikeHaEntityId
+  ) {
+    return null;
+  }
+  const wyzeList = wyzeSnap && Array.isArray(wyzeSnap.lights) ? wyzeSnap.lights : [];
+  if (!wyzeList.length) return null;
+  const clean = String(rawTarget || "")
+    .replace(/^wyze-bridge:/i, "")
+    .trim()
+    .toLowerCase()
+    .replace(/[_-]+/g, " ")
+    .replace(/\s+/g, " ");
+  if (!clean) return null;
+  const stripLight = (s) => s.replace(/\s+(?:light|bulb|spotlight|floodlight)$/i, "").trim();
+  const cleanBase = stripLight(clean);
+  return (
+    wyzeList.find((w) => {
+      if (!w) return false;
+      const idNorm = String(w.id || "").toLowerCase().replace(/[_-]+/g, " ").trim();
+      const nameNorm = String(w.name || "").toLowerCase().replace(/[_-]+/g, " ").trim();
+      const nickNorm = String(w.nickname || "").toLowerCase().replace(/[_-]+/g, " ").trim();
+      if (idNorm === clean || nameNorm === clean || nickNorm === clean) return true;
+      if (cleanBase && (idNorm === cleanBase || nickNorm === cleanBase || stripLight(nameNorm) === cleanBase)) return true;
+      if (clean === "front door light" || clean === "front door bulb" || clean === "foyer front door bulb") {
+        return idNorm.includes("front door");
+      }
+      if (clean === "back door light" || clean === "back foyer light" || clean === "back foyer bulb" || clean === "back door bulb") {
+        return idNorm.includes("back foyer");
+      }
+      return false;
+    }) || null
+  );
+}
+
+function findTuyaLightMatch(mqSnap, rawTarget, requestedSource = "") {
+  const looksLikeHaEntityId = /^[a-z0-9_]+\.[a-z0-9_]+$/i.test(String(rawTarget || "").replace(/^ha:/i, ""));
+  if (
+    requestedSource === "ha" ||
+    requestedSource === "z2m" ||
+    requestedSource === "ble-bridge" ||
+    String(rawTarget || "").startsWith("ha:") ||
+    looksLikeHaEntityId
+  ) {
+    return null;
+  }
+  const tuyaList = mqSnap && Array.isArray(mqSnap.tuyaLights) ? mqSnap.tuyaLights : [];
+  const clean = String(rawTarget || "").replace(/^tuya-bridge:/i, "").trim().toLowerCase();
+  if (!clean) return null;
+  const isAliasMatch = (t) => {
+    const idLow = String(t.id || "").trim().toLowerCase();
+    const nameLow = String(t.name || "").trim().toLowerCase();
+    if (idLow === clean || nameLow === clean) return true;
+    if (idLow === "star-projector" || nameLow.includes("universe")) {
+      return clean === "the universe" || clean === "universe" || clean === "star projector" || clean === "sk20";
+    }
+    return false;
+  };
+  return tuyaList.find((t) => t && isAliasMatch(t)) || null;
+}
+
+function buildTuyaLightPayload(body = {}) {
+  const normState = body.state ? String(body.state).toUpperCase() : "";
+  const rgb = parseColorInput(body);
+  const reqEffect = typeof body.effect === "string" && body.effect.trim() ? body.effect.trim() : null;
+  const hasLaser = typeof body.laser === "boolean";
+  const hasNebula = typeof body.nebula === "boolean";
+  const hasRot = typeof body.rotationSpeed === "number" && Number.isFinite(body.rotationSpeed);
+  const hasLaserBri = typeof body.laserBrightness === "number" && Number.isFinite(body.laserBrightness);
+  const hasBri = typeof body.brightness === "number" || typeof body.brightnessPct === "number";
+
+  const payload = { source: body.source || "home-hub" };
+  if (normState) payload.state = normState;
+  else if (rgb || reqEffect || hasBri || hasLaser || hasNebula || hasRot || hasLaserBri) {
+    payload.state = "ON";
+  }
+  if (payload.state !== "OFF") {
+    if (typeof body.brightnessPct === "number" && Number.isFinite(body.brightnessPct)) {
+      payload.brightnessPct = Math.max(1, Math.min(100, Math.round(body.brightnessPct)));
+    } else if (typeof body.brightness === "number" && Number.isFinite(body.brightness)) {
+      payload.brightness = Math.max(1, Math.min(255, Math.round(body.brightness)));
+    }
+    if (rgb) payload.color = { r: rgb[0], g: rgb[1], b: rgb[2] };
+    if (reqEffect) payload.effect = reqEffect;
+    if (hasLaser) payload.laser = body.laser;
+    if (hasNebula) payload.nebula = body.nebula;
+    if (hasRot) payload.rotationSpeed = Math.max(0, Math.min(100, Math.round(body.rotationSpeed)));
+    if (hasLaserBri) payload.laserBrightness = Math.max(0, Math.min(100, Math.round(body.laserBrightness)));
+  }
+  return payload;
+}
+
+const HA_CONTROL_PRIORITY = [
+  "light",
+  "switch",
+  "climate",
+  "water_heater",
+  "lock",
+  "fan",
+  "cover",
+  "vacuum",
+  "humidifier",
+  "media_player",
+  "remote",
+  "scene",
+  "script",
+  "button",
+  "input_boolean",
+  "input_button",
+  "select",
+  "input_select",
+  "number",
+  "input_number",
+];
+
+function resolveHaEntityTarget(rawTarget, haSnapshot) {
+  const entities = (haSnapshot && Array.isArray(haSnapshot.entities) ? haSnapshot.entities : []) || [];
+  const raw = String(rawTarget || "").trim().replace(/^ha:/i, "");
+  if (!raw) return { match: null, matches: [] };
+  const low = raw.toLowerCase();
+
+  const exactId = entities.find((e) => String(e.entityId || "").toLowerCase() === low);
+  if (exactId) return { match: exactId, matches: [exactId] };
+
+  const exactName = entities.filter((e) => {
+    const fn = String(e.friendlyName || "").trim().toLowerCase();
+    const dn = String(e.deviceName || "").trim().toLowerCase();
+    const mfrFn = e.manufacturer ? `${e.manufacturer} ${e.friendlyName}`.trim().toLowerCase() : "";
+    return fn === low || dn === low || (mfrFn && mfrFn === low);
+  });
+  if (exactName.length === 1) return { match: exactName[0], matches: exactName };
+
+  const pool = exactName.length > 1
+    ? exactName
+    : entities.filter((e) => {
+        const hay = `${e.entityId || ""} ${e.friendlyName || ""} ${e.deviceName || ""} ${e.manufacturer || ""} ${e.model || ""}`.toLowerCase();
+        return hay.includes(low);
+      });
+  if (!pool.length) return { match: null, matches: [] };
+
+  const controllable = pool.filter((e) => HA_CONTROL_PRIORITY.includes(e.domain));
+  const ranked = (controllable.length ? controllable : pool).slice().sort((a, b) => {
+    const ia = HA_CONTROL_PRIORITY.indexOf(a.domain);
+    const ib = HA_CONTROL_PRIORITY.indexOf(b.domain);
+    const ra = ia >= 0 ? ia : 99;
+    const rb = ib >= 0 ? ib : 99;
+    if (ra !== rb) return ra - rb;
+    return String(a.entityId).localeCompare(String(b.entityId));
+  });
+
+  if (ranked.length === 1) return { match: ranked[0], matches: ranked };
+  return { match: null, matches: ranked.slice(0, 12) };
+}
+
+function buildHaServiceInvocation(entity, body = {}) {
+  const dom = body.domain ? String(body.domain).trim() : entity.domain;
+  if (body.domain && body.service) {
+    return {
+      domain: dom,
+      service: String(body.service).trim(),
+      data: { entity_id: entity.entityId, ...(body.serviceData && typeof body.serviceData === "object" ? body.serviceData : {}) },
+    };
+  }
+
+  const rawState = body.state !== undefined && body.state !== null ? String(body.state).trim() : "";
+  const upState = rawState.toUpperCase();
+  const rgb = parseColorInput(body);
+  const briRaw =
+    typeof body.brightness === "number" && Number.isFinite(body.brightness)
+      ? Math.max(1, Math.min(254, Math.round(body.brightness)))
+      : typeof body.brightnessPct === "number" && Number.isFinite(body.brightnessPct)
+        ? pctToBrightness(body.brightnessPct)
+        : undefined;
+  const ctRaw =
+    typeof body.colorTemp === "number" && Number.isFinite(body.colorTemp)
+      ? Math.round(body.colorTemp)
+      : undefined;
+
+  if (dom === "light") {
+    const svc = upState === "OFF" ? "turn_off" : upState === "TOGGLE" ? "toggle" : "turn_on";
+    const data = { entity_id: entity.entityId };
+    if (svc === "turn_on") {
+      if (briRaw !== undefined) data.brightness = briRaw;
+      if (ctRaw !== undefined) data.color_temp = ctRaw;
+      if (rgb) data.rgb_color = rgb;
+    }
+    return { domain: "light", service: svc, data };
+  }
+
+  if (["switch", "fan", "humidifier", "input_boolean"].includes(dom)) {
+    const svc = upState === "OFF" ? "turn_off" : upState === "TOGGLE" ? "toggle" : "turn_on";
+    const data = { entity_id: entity.entityId };
+    if (dom === "fan" && svc === "turn_on" && typeof body.percentage === "number") {
+      data.percentage = Math.max(0, Math.min(100, Math.round(body.percentage)));
+    }
+    return { domain: dom, service: svc, data };
+  }
+
+  if (dom === "lock") {
+    return { domain: "lock", service: upState === "UNLOCK" ? "unlock" : "lock", data: { entity_id: entity.entityId } };
+  }
+
+  if (dom === "cover") {
+    const svc = upState === "CLOSE" || upState === "OFF" ? "close_cover" : upState === "STOP" ? "stop_cover" : "open_cover";
+    return { domain: "cover", service: svc, data: { entity_id: entity.entityId } };
+  }
+
+  if (dom === "vacuum") {
+    const svc =
+      upState === "PAUSE"
+        ? "pause"
+        : upState === "STOP"
+          ? "stop"
+          : upState === "OFF" || upState === "RETURN" || upState === "DOCK"
+            ? "return_to_base"
+            : "start";
+    return { domain: "vacuum", service: svc, data: { entity_id: entity.entityId } };
+  }
+
+  if (dom === "climate") {
+    if (typeof body.temperature === "number" && Number.isFinite(body.temperature)) {
+      const data = { entity_id: entity.entityId, temperature: body.temperature };
+      if (body.hvacMode) data.hvac_mode = String(body.hvacMode).toLowerCase();
+      return { domain: "climate", service: "set_temperature", data };
+    }
+    if (body.hvacMode || (rawState && !["ON", "OFF", "TOGGLE"].includes(upState))) {
+      return {
+        domain: "climate",
+        service: "set_hvac_mode",
+        data: { entity_id: entity.entityId, hvac_mode: String(body.hvacMode || rawState).toLowerCase() },
+      };
+    }
+    return { domain: "climate", service: upState === "OFF" ? "turn_off" : "turn_on", data: { entity_id: entity.entityId } };
+  }
+
+  if (dom === "water_heater") {
+    if (typeof body.temperature === "number" && Number.isFinite(body.temperature)) {
+      const data = { entity_id: entity.entityId, temperature: body.temperature };
+      if (body.operationMode) data.operation_mode = String(body.operationMode);
+      return { domain: "water_heater", service: "set_temperature", data };
+    }
+    if (body.operationMode || (rawState && !["ON", "OFF", "TOGGLE"].includes(upState))) {
+      return {
+        domain: "water_heater",
+        service: "set_operation_mode",
+        data: { entity_id: entity.entityId, operation_mode: String(body.operationMode || rawState) },
+      };
+    }
+    return { domain: "water_heater", service: upState === "OFF" ? "turn_off" : "turn_on", data: { entity_id: entity.entityId } };
+  }
+
+  if (dom === "media_player") {
+    if (typeof body.volumeLevel === "number" && Number.isFinite(body.volumeLevel)) {
+      return {
+        domain: "media_player",
+        service: "volume_set",
+        data: { entity_id: entity.entityId, volume_level: Math.max(0, Math.min(1, body.volumeLevel)) },
+      };
+    }
+    const svc =
+      upState === "OFF"
+        ? "turn_off"
+        : upState === "ON"
+          ? "turn_on"
+          : upState === "PLAY"
+            ? "media_play"
+            : upState === "PAUSE"
+              ? "media_pause"
+              : upState === "STOP"
+                ? "media_stop"
+                : "media_play_pause";
+    return { domain: "media_player", service: svc, data: { entity_id: entity.entityId } };
+  }
+
+  if (dom === "scene" || dom === "script") {
+    return { domain: dom, service: "turn_on", data: { entity_id: entity.entityId } };
+  }
+  if (dom === "button" || dom === "input_button") {
+    return { domain: dom, service: "press", data: { entity_id: entity.entityId } };
+  }
+  if (dom === "select" || dom === "input_select") {
+    return { domain: dom, service: "select_option", data: { entity_id: entity.entityId, option: body.option || rawState } };
+  }
+  if (dom === "number" || dom === "input_number") {
+    return { domain: dom, service: "set_value", data: { entity_id: entity.entityId, value: Number(body.value ?? rawState) } };
+  }
+
+  return {
+    domain: dom,
+    service: upState === "OFF" ? "turn_off" : "turn_on",
+    data: { entity_id: entity.entityId },
+  };
+}
 
 function resolveZ2mTargetName(rawTarget, mqttSnapshot) {
   const raw = String(rawTarget ?? "");
@@ -351,10 +711,33 @@ function createHomeHubApp(opts = {}) {
     onUpdate: () => scheduleOverviewBroadcast(),
   });
 
+  let cameraPtzClient = null;
   const frigateClient = opts.frigateClient || createFrigateClient({
     url: config.frigateUrl,
     fallbackUrl: config.frigateFallbackUrl,
+    onUpdate: () => {
+      if (cameraPtzClient && opts.probeUpstream !== false) {
+        cameraPtzClient.syncFromFrigate().catch(() => {});
+      }
+      scheduleOverviewBroadcast();
+    },
+  });
+  cameraPtzClient = opts.cameraPtzClient || createCameraPtzClient({
+    frigateClient,
+    probeUpstream: opts.probeUpstream !== false,
     onUpdate: () => scheduleOverviewBroadcast(),
+  });
+
+  const wyzeBridgeClient = opts.wyzeBridgeClient || createWyzeBridgeClient({
+    url: config.wyzeBridgeUrl,
+    fallbackUrl: config.wyzeBridgeFallbackUrl,
+    stateFile: opts.wyzeLightsStateFile,
+    ...(opts.wyzeFetchFn ? { fetchFn: opts.wyzeFetchFn } : {}),
+    onUpdate: () => {
+      invalidateOverviewCache();
+      scheduleLightsBroadcast();
+      scheduleOverviewBroadcast();
+    },
   });
 
   const clusterClient = opts.clusterClient || createClusterClient({
@@ -386,10 +769,30 @@ function createHomeHubApp(opts = {}) {
     if (!overviewDirty && cachedOverview && now - cachedOverviewAtMs < 5000) {
       return cachedOverview;
     }
+    const frigateSnap = frigateClient.getSnapshot();
+    const wyzeSnap = wyzeBridgeClient.getSnapshot();
+    const wyzeSpotByCam = new Map();
+    for (const wl of (wyzeSnap && Array.isArray(wyzeSnap.lights) ? wyzeSnap.lights : [])) {
+      wyzeSpotByCam.set(String(wl.camera || wl.id || "").toLowerCase(), {
+        supported: true,
+        target: wl.id,
+        name: wl.name,
+        state: wl.state,
+        online: wl.online !== false,
+      });
+    }
+    if (frigateSnap && Array.isArray(frigateSnap.cameras)) {
+      frigateSnap.cameras = frigateSnap.cameras.map((cam) => ({
+        ...cam,
+        ptz: cameraPtzClient.getCameraCapabilities(cam.name),
+        spotlight: wyzeSpotByCam.get(String(cam.name || "").toLowerCase()) || cam.spotlight || null,
+      }));
+    }
     cachedOverview = buildUnifiedOverview({
       mqtt: mqttClient.getSnapshot(),
       ha: haClient.getSnapshot(),
-      frigate: frigateClient.getSnapshot(),
+      frigate: frigateSnap,
+      wyzeBridge: wyzeSnap,
       cluster: clusterClient.getSnapshot(),
       wifi: googleWifiClient.getSnapshot(),
       config,
@@ -449,6 +852,507 @@ function createHomeHubApp(opts = {}) {
     } catch {}
     return "";
   }
+
+  async function executeSingleDeviceControl(body = {}, { confirmCritical = false } = {}) {
+    const rawTarget = String(body.target || body.entityId || body.name || body.device || "").trim();
+    if (!rawTarget) {
+      return { statusCode: 400, ok: false, error: "Missing target device or entity" };
+    }
+    const requestedSource = body.source ? String(body.source).trim().toLowerCase() : "";
+    const mqSnap = mqttClient.getSnapshot();
+    const haSnap = haClient.getSnapshot();
+    const looksLikeHaEntityId = /^[a-z0-9_]+\.[a-z0-9_]+$/i.test(rawTarget.replace(/^ha:/i, ""));
+
+    const z2mNames = [
+      ...((mqSnap && mqSnap.devices) || []).map((d) => d && d.friendlyName).filter(Boolean),
+      ...((mqSnap && mqSnap.groups) || []).map((g) => g && g.friendlyName).filter(Boolean),
+    ];
+    const exactZ2m =
+      requestedSource !== "ha" && requestedSource !== "ble-bridge" && requestedSource !== "tuya-bridge" && requestedSource !== "wyze-bridge" && !rawTarget.startsWith("ha:") && !looksLikeHaEntityId
+        ? z2mNames.find((n) => n.trim().toLowerCase() === rawTarget.toLowerCase()) || null
+        : null;
+
+    const exactWyze = findWyzeLightMatch(wyzeBridgeClient.getSnapshot(), rawTarget, requestedSource);
+    if (exactWyze && (requestedSource === "wyze-bridge" || !exactZ2m)) {
+      const nextState = body.state ? String(body.state).toUpperCase() : "TOGGLE";
+      const out = await wyzeBridgeClient.setSpotlight(exactWyze.camera || exactWyze.id, nextState);
+      if (out.ok) {
+        invalidateOverviewCache();
+        scheduleLightsBroadcast();
+      }
+      return { statusCode: out.ok ? 200 : out.status || 503, ...out, source: "wyze-bridge", target: exactWyze.id, name: exactWyze.name };
+    }
+
+    const exactTuya = findTuyaLightMatch(mqSnap, rawTarget, requestedSource);
+    if (exactTuya && (requestedSource === "tuya-bridge" || !exactZ2m)) {
+      const payload = buildTuyaLightPayload({ ...body, source: "home-hub" });
+      if (!payload.state) {
+        return { statusCode: 400, ok: false, error: "Missing control state or payload" };
+      }
+      const pub = mqttClient.setTuyaLight(exactTuya.id, payload);
+      if (pub.ok) {
+        invalidateOverviewCache();
+        scheduleLightsBroadcast();
+      }
+      return { statusCode: pub.ok ? 200 : 503, ...pub, source: "tuya-bridge", target: exactTuya.id, payload };
+    }
+
+    const bleList = mqSnap && Array.isArray(mqSnap.bleLights) ? mqSnap.bleLights : [];
+    const cleanBleTarget = rawTarget.replace(/^ble-bridge:/i, "").trim().toLowerCase();
+    const exactBle =
+      requestedSource !== "ha" && requestedSource !== "z2m" && !rawTarget.startsWith("ha:") && !looksLikeHaEntityId
+        ? bleList.find(
+            (b) =>
+              b &&
+              (String(b.id || "").toLowerCase() === cleanBleTarget ||
+                String(b.name || "").trim().toLowerCase() === cleanBleTarget)
+          ) || null
+        : null;
+
+    if (exactBle && (requestedSource === "ble-bridge" || !exactZ2m)) {
+      const normState = body.state ? String(body.state).toUpperCase() : "";
+      const rgb = parseColorInput(body);
+      const reqEffect = typeof body.effect === "string" && body.effect.trim() ? body.effect.trim() : null;
+      const payload = { source: "home-hub" };
+      if (normState) payload.state = normState;
+      else if (rgb || reqEffect || typeof body.brightness === "number" || typeof body.brightnessPct === "number") {
+        payload.state = "ON";
+      }
+      if (typeof body.brightnessPct === "number" && Number.isFinite(body.brightnessPct)) {
+        payload.brightnessPct = Math.max(1, Math.min(100, Math.round(body.brightnessPct)));
+      } else if (typeof body.brightness === "number" && Number.isFinite(body.brightness)) {
+        payload.brightness = Math.max(1, Math.min(255, Math.round(body.brightness)));
+      }
+      if (rgb) payload.color = { r: rgb[0], g: rgb[1], b: rgb[2] };
+      if (reqEffect) payload.effect = reqEffect;
+      if (!payload.state) {
+        return { statusCode: 400, ok: false, error: "Missing control state or payload" };
+      }
+      const pub = mqttClient.setBleLight(exactBle.id, payload);
+      if (pub.ok) {
+        invalidateOverviewCache();
+        scheduleLightsBroadcast();
+      }
+      return { statusCode: pub.ok ? 200 : 503, ...pub, source: "ble-bridge", target: exactBle.id, payload };
+    }
+
+    let haResolved = null;
+    if (requestedSource === "ha" || rawTarget.startsWith("ha:") || looksLikeHaEntityId || !exactZ2m) {
+      if (haSnap && haSnap.authenticated) {
+        haResolved = resolveHaEntityTarget(rawTarget, haSnap);
+      }
+    }
+
+    if (requestedSource !== "z2m" && haResolved && haResolved.match && (requestedSource === "ha" || rawTarget.startsWith("ha:") || looksLikeHaEntityId || !exactZ2m)) {
+      const entity = haResolved.match;
+      const inv = buildHaServiceInvocation(entity, body);
+      const critMsg = isCriticalDevice(entity.entityId) || isCriticalDevice(entity.friendlyName);
+      const isPowerOff =
+        ["turn_off", "toggle"].includes(String(inv.service || "").toLowerCase()) ||
+        String(inv.domain || "").toLowerCase() === "switch";
+      if (critMsg && isPowerOff && !confirmCritical) {
+        return {
+          statusCode: 409,
+          ok: false,
+          requiresConfirmation: true,
+          source: "ha",
+          target: entity.entityId,
+          warning: critMsg,
+        };
+      }
+      const result = await haClient.callService(inv.domain, inv.service, inv.data);
+      if (result.ok) invalidateOverviewCache();
+      return {
+        statusCode: result.ok ? 200 : result.status || 502,
+        ...result,
+        source: "ha",
+        target: entity.entityId,
+        friendlyName: entity.friendlyName,
+        domain: inv.domain,
+        service: inv.service,
+        data: inv.data,
+      };
+    }
+
+    if (exactZ2m && requestedSource !== "ha") {
+      const critMsg = isCriticalDevice(exactZ2m.trim());
+      const normState = body.state ? String(body.state).toUpperCase() : "";
+      const rgb = parseColorInput(body);
+      const payload = body.payload && typeof body.payload === "object" ? { ...body.payload } : {};
+      if (normState) payload.state = normState;
+      else if (!payload.state && (rgb || typeof body.brightness === "number" || typeof body.brightnessPct === "number" || typeof body.colorTemp === "number")) {
+        payload.state = "ON";
+      }
+      if (typeof body.brightness === "number" && Number.isFinite(body.brightness)) {
+        payload.brightness = Math.max(1, Math.min(254, Math.round(body.brightness)));
+      } else if (typeof body.brightnessPct === "number" && Number.isFinite(body.brightnessPct)) {
+        payload.brightness = pctToBrightness(body.brightnessPct);
+      }
+      if (typeof body.colorTemp === "number" && Number.isFinite(body.colorTemp)) {
+        payload.color_temp = Math.round(body.colorTemp);
+      }
+      if (rgb) payload.color = { r: rgb[0], g: rgb[1], b: rgb[2] };
+
+      if (!Object.keys(payload).length) {
+        return { statusCode: 400, ok: false, error: "Missing control state or payload" };
+      }
+      const isTurningOff =
+        String(payload.state || "").toUpperCase() === "OFF" ||
+        String(payload.state || "").toUpperCase() === "TOGGLE";
+      if (critMsg && isTurningOff && !confirmCritical) {
+        return {
+          statusCode: 409,
+          ok: false,
+          requiresConfirmation: true,
+          source: "z2m",
+          target: exactZ2m,
+          warning: critMsg,
+        };
+      }
+      const pub = mqttClient.setZ2m(exactZ2m, payload);
+      if (pub.ok) invalidateOverviewCache();
+      return { statusCode: pub.ok ? 200 : 503, ...pub, source: "z2m", target: exactZ2m, payload };
+    }
+
+    if (haResolved && haResolved.matches && haResolved.matches.length > 1) {
+      return {
+        statusCode: 400,
+        ok: false,
+        error: `Ambiguous target '${rawTarget}' matched ${haResolved.matches.length} Home Assistant entities`,
+      };
+    }
+
+    return { statusCode: 404, ok: false, error: `Device or entity '${rawTarget}' not found` };
+  }
+
+  async function executeGroupControl(params = {}, { confirmCritical = false } = {}) {
+    const groupKey = String(params.group || params.groupId || params.target || "").trim();
+    const reqState = params.state ? String(params.state).toUpperCase() : "ON";
+    const briPct = typeof params.brightnessPct === "number" && Number.isFinite(params.brightnessPct)
+      ? Math.max(1, Math.min(100, Math.round(params.brightnessPct)))
+      : null;
+    const briRaw = typeof params.brightness === "number" && Number.isFinite(params.brightness)
+      ? Math.max(1, Math.min(254, Math.round(params.brightness)))
+      : briPct !== null
+        ? pctToBrightness(briPct)
+        : undefined;
+    const rgb = parseColorInput(params);
+    const reqEffect = typeof params.effect === "string" && params.effect.trim() ? params.effect.trim() : null;
+
+    const z2mList = Array.isArray(params.z2mTargets) ? [...params.z2mTargets] : [];
+    const haList = Array.isArray(params.haEntities) ? [...params.haEntities] : [];
+    const bleList = Array.isArray(params.bleTargets) ? [...params.bleTargets] : [];
+    const tuyaList = Array.isArray(params.tuyaTargets) ? [...params.tuyaTargets] : [];
+    const memberList = Array.isArray(params.members) ? [...params.members] : [];
+
+    // Also inspect live Z2M groups if no explicit member lists were supplied
+    if (!z2mList.length && !haList.length && !bleList.length && !tuyaList.length && !memberList.length && groupKey) {
+      const mqSnap = mqttClient.getSnapshot();
+      const liveGroups = (mqSnap && Array.isArray(mqSnap.groups) ? mqSnap.groups : []) || [];
+      const lowKey = groupKey.toLowerCase().replace(/^device_group:/, "").replace(/_/g, " ");
+      const matchedGroup = liveGroups.find((g) => g && g.friendlyName && g.friendlyName.trim().toLowerCase() === lowKey);
+      if (matchedGroup) {
+        z2mList.push(matchedGroup.friendlyName);
+      } else {
+        memberList.push(groupKey);
+      }
+    }
+
+    const tasks = [];
+    for (const t of z2mList) {
+      if (isCriticalDevice(t) && !confirmCritical) {
+        return { statusCode: 409, ok: false, requiresConfirmation: true, warning: isCriticalDevice(t), target: t };
+      }
+      const pl = { state: reqState };
+      if (reqState !== "OFF") {
+        if (briRaw !== undefined) pl.brightness = briRaw;
+        if (typeof params.colorTemp === "number") pl.color_temp = Math.round(params.colorTemp);
+        if (rgb) pl.color = { r: rgb[0], g: rgb[1], b: rgb[2] };
+      }
+      tasks.push(Promise.resolve({ target: t, source: "z2m", ...mqttClient.setZ2m(t, pl) }));
+    }
+    for (const ent of haList) {
+      if (isCriticalDevice(ent) && !confirmCritical) {
+        return { statusCode: 409, ok: false, requiresConfirmation: true, warning: isCriticalDevice(ent), target: ent };
+      }
+      const domain = String(ent).startsWith("switch.") ? "switch" : "light";
+      const svc = reqState === "ON" ? "turn_on" : reqState === "OFF" ? "turn_off" : "toggle";
+      const data = { entity_id: ent };
+      if (domain === "light" && svc === "turn_on") {
+        if (briRaw !== undefined) data.brightness = briRaw;
+        if (typeof params.colorTemp === "number") data.color_temp = Math.round(params.colorTemp);
+        if (rgb) data.rgb_color = rgb;
+      }
+      tasks.push(haClient.callService(domain, svc, data).then((r) => ({ target: ent, source: "ha", ...r })));
+    }
+    for (const bleId of bleList) {
+      const pl = { state: reqState, source: "home-hub" };
+      if (reqState !== "OFF") {
+        if (briPct !== null) pl.brightnessPct = briPct;
+        else if (briRaw !== undefined) pl.brightness = briRaw;
+        if (rgb) pl.color = { r: rgb[0], g: rgb[1], b: rgb[2] };
+        if (reqEffect) pl.effect = reqEffect;
+      }
+      tasks.push(Promise.resolve({ target: bleId, source: "ble-bridge", ...mqttClient.setBleLight(bleId, pl) }));
+    }
+    for (const tuyaId of tuyaList) {
+      const pl = buildTuyaLightPayload({ ...params, state: reqState, source: "home-hub" });
+      tasks.push(Promise.resolve({ target: tuyaId, source: "tuya-bridge", ...mqttClient.setTuyaLight(tuyaId, pl) }));
+    }
+    const wyzeList = Array.isArray(params.wyzeTargets) ? params.wyzeTargets : [];
+    for (const wyzeId of wyzeList) {
+      tasks.push(wyzeBridgeClient.setSpotlight(wyzeId, reqState).then((r) => ({ target: wyzeId, source: "wyze-bridge", ...r })));
+    }
+    for (const m of memberList) {
+      tasks.push(executeSingleDeviceControl({ ...params, target: m, state: reqState }, { confirmCritical }));
+    }
+
+    const settled = await Promise.allSettled(tasks);
+    const results = settled.map((s) => (s.status === "fulfilled" ? s.value : { ok: false, error: s.reason && s.reason.message }));
+    const okCount = results.filter((r) => r && r.ok).length;
+    if (okCount > 0) {
+      invalidateOverviewCache();
+      scheduleLightsBroadcast();
+    }
+    return {
+      statusCode: results.length && okCount === 0 ? 503 : 200,
+      ok: results.length > 0 && okCount > 0,
+      count: results.length,
+      succeeded: okCount,
+      group: groupKey,
+      results,
+      summary: `Group '${params.label || groupKey || "group"}' (${okCount}/${results.length} targets) -> ${reqState}`,
+    };
+  }
+
+  const bus = opts.bus || (!opts.mqttClient && process.env.DISABLE_MQTT !== "1"
+    ? eventBus.createBusClient({
+        app: "home-hub",
+        instanceId: nodeId,
+        nodeId,
+        version: PKG_VERSION,
+        primaryHost: config.mqttHost,
+        fallbackHost: config.mqttFallbackHost,
+        port: config.mqttPort,
+        clusterAgentUrl: config.clusterAgentUrl,
+        clusterToken: getClusterTokenSafe(),
+        capabilities: ["command-bus", "smart-home"],
+      })
+    : null);
+
+  const commandClient = opts.commandClient || (!opts.mqttClient
+    ? commandBus.createCommandClient({
+        clusterAgentUrl: config.clusterAgentUrl || "http://127.0.0.1:8080",
+        clusterToken: getClusterTokenSafe(),
+        surface: "home-hub",
+        actor: "home-hub",
+        bus,
+      })
+    : null);
+
+  const listenPort = opts.port !== undefined ? opts.port : config.port;
+  const cmdProvider = commandBus.createCommandProvider({
+    bus,
+    app: "home-hub",
+    instanceId: nodeId,
+    version: PKG_VERSION,
+    httpBaseUrl: `http://127.0.0.1:${listenPort}${basePath}`,
+    log: (msg) => console.log(msg),
+    actions: [
+      {
+        id: "home.device.control",
+        domain: "home",
+        scope: "device",
+        action: "control",
+        title: "Control smart-home device",
+        description: "Turn on/off, dim, or set color on a Zigbee2MQTT, Home Assistant, or BLE device",
+        safetyLevel: "safe",
+        privacyMin: "household",
+        aliases: ["control device", "toggle device"],
+        paramsSchema: {
+          type: "object",
+          required: ["target"],
+          properties: {
+            target: { type: "string", minLength: 1 },
+            source: { type: "string" },
+            state: { type: "string" },
+            brightness: { type: "number" },
+            brightnessPct: { type: "number" },
+          },
+        },
+        handler: async (params, ctx) => {
+          const confirmCritical = Boolean(ctx && ctx.options && ctx.options.confirmCritical);
+          return executeSingleDeviceControl(params, { confirmCritical });
+        },
+      },
+      {
+        id: "home.room.lights",
+        domain: "home",
+        scope: "room",
+        action: "lights",
+        title: "Control room or floor lights",
+        description: "Set lights on/off or brightness across a room, floor, or whole house",
+        safetyLevel: "safe",
+        privacyMin: "household",
+        aliases: ["room lights", "floor lights"],
+        paramsSchema: {
+          type: "object",
+          properties: {
+            roomId: { type: "string" },
+            floorId: { type: "string" },
+            state: { type: "string", default: "ON" },
+            brightnessPct: { type: "number" },
+          },
+        },
+        handler: async (params) => {
+          const reqState = String(params.state || "ON").toUpperCase();
+          const lightsSnap = buildCurrentLights();
+          const roomsToControl = [];
+          for (const fl of lightsSnap.floors) {
+            if (params.floorId && fl.id !== params.floorId) continue;
+            for (const r of fl.rooms) {
+              if (params.roomId && r.id !== params.roomId) continue;
+              roomsToControl.push(r);
+            }
+          }
+          if (!roomsToControl.length) {
+            return { statusCode: 404, ok: false, error: "No matching rooms with lights found" };
+          }
+          const jobs = [];
+          for (const r of roomsToControl) {
+            for (const l of r.lights) {
+              if (isCriticalDevice(l.target)) continue;
+              jobs.push(
+                executeSingleDeviceControl(
+                  { ...params, source: l.source, target: l.target, state: reqState },
+                  { confirmCritical: false }
+                )
+              );
+            }
+          }
+          const settled = await Promise.allSettled(jobs);
+          const results = settled.map((s) => (s.status === "fulfilled" ? s.value : { ok: false, error: s.reason && s.reason.message }));
+          const okCount = results.filter((r) => r && r.ok).length;
+          if (okCount > 0) {
+            invalidateOverviewCache();
+            scheduleLightsBroadcast();
+          }
+          return {
+            ok: okCount > 0 || results.length === 0,
+            count: results.length,
+            results,
+            summary: `Set ${okCount}/${results.length} light(s) -> ${reqState}`,
+          };
+        },
+      },
+      {
+        id: "home.group.control",
+        domain: "home",
+        scope: "group",
+        action: "control",
+        title: "Control cross-protocol device group",
+        description: "Control a multi-protocol device group (Z2M + HA + BLE) in parallel",
+        safetyLevel: "safe",
+        privacyMin: "household",
+        aliases: ["control group", "holiday lights", "sitting room holiday lights"],
+        paramsSchema: {
+          type: "object",
+          required: ["group"],
+          properties: {
+            group: { type: "string", minLength: 1 },
+            state: { type: "string", default: "ON" },
+            brightnessPct: { type: "number" },
+          },
+        },
+        handler: async (params, ctx) => {
+          const confirmCritical = Boolean(ctx && ctx.options && ctx.options.confirmCritical);
+          return executeGroupControl(params, { confirmCritical });
+        },
+      },
+      {
+        id: "home.lock.all",
+        domain: "home",
+        scope: "lock",
+        action: "all",
+        title: "Lock all doors",
+        description: "Lock all configured Kwikset / Z2M door locks",
+        safetyLevel: "confirm",
+        privacyMin: "household",
+        aliases: ["lock all doors", "lock the house"],
+        paramsSchema: { type: "object", properties: {} },
+        handler: async () => {
+          const results = DOOR_LOCK_NAMES.map((name) => ({
+            name,
+            ...mqttClient.setZ2m(name, { state: "LOCK" }),
+          }));
+          const ok = results.every((r) => r.ok);
+          return { ok, results, summary: ok ? `Locked ${results.length} door(s).` : "One or more door locks failed." };
+        },
+      },
+      {
+        id: "home.ha.service",
+        domain: "home",
+        scope: "ha",
+        action: "service",
+        title: "Call Home Assistant service",
+        description: "Invoke a Home Assistant domain.service call",
+        safetyLevel: "safe",
+        privacyMin: "household",
+        aliases: ["home assistant service"],
+        paramsSchema: {
+          type: "object",
+          required: ["domain", "service"],
+          properties: {
+            domain: { type: "string" },
+            service: { type: "string" },
+            data: { type: "object" },
+          },
+        },
+        handler: async (params) => {
+          const res = await haClient.callService(params.domain, params.service, params.data || {});
+          if (res.ok) invalidateOverviewCache();
+          return { ...res, summary: `Called HA ${params.domain}.${params.service}` };
+        },
+      },
+      {
+        id: "home.overview.get",
+        domain: "home",
+        scope: "overview",
+        action: "get",
+        title: "Get Home Hub overview",
+        description: "Return live house overview snapshot",
+        safetyLevel: "safe",
+        privacyMin: "household",
+        aliases: ["home overview", "house status"],
+        paramsSchema: { type: "object", properties: {} },
+        handler: async () => ({ ok: true, summary: "Fetched Home Hub overview", result: buildCurrentOverview() }),
+      },
+      {
+        id: "home.room.get",
+        domain: "home",
+        scope: "room",
+        action: "get",
+        title: "Get room status",
+        description: "Return live devices and telemetry for a single room",
+        safetyLevel: "safe",
+        privacyMin: "household",
+        aliases: ["room status"],
+        paramsSchema: {
+          type: "object",
+          required: ["roomId"],
+          properties: { roomId: { type: "string" } },
+        },
+        handler: async (params) => {
+          const ov = buildCurrentOverview();
+          for (const fl of ov.house.floors || []) {
+            const room = (fl.rooms || []).find((r) => r.id === params.roomId || r.name.toLowerCase() === String(params.roomId).toLowerCase());
+            if (room) return { ok: true, summary: `Room ${room.name}`, result: room };
+          }
+          return { statusCode: 404, ok: false, error: `Room '${params.roomId}' not found` };
+        },
+      },
+    ],
+  });
 
   const serveStatic = (relPath, res, req) => {
     if (String(relPath || "").startsWith("/shared-ui/")) {
@@ -511,9 +1415,21 @@ function createHomeHubApp(opts = {}) {
         const briRaw = briPct !== null ? pctToBrightness(briPct) : undefined;
         const hasColorTemp = typeof body.colorTemp === "number" && Number.isFinite(body.colorTemp);
         const ctRaw = hasColorTemp ? Math.round(body.colorTemp) : undefined;
+        const rgbColor = parseColorInput(body);
+        const hasColor = Boolean(rgbColor);
+        const reqEffect = typeof body.effect === "string" && body.effect.trim() ? body.effect.trim() : null;
+        const reqSpeed =
+          typeof body.speed === "number" && Number.isFinite(body.speed)
+            ? Math.max(1, Math.min(100, Math.round(body.speed)))
+            : undefined;
+        const hasProjectorCtrl =
+          typeof body.laser === "boolean" ||
+          typeof body.nebula === "boolean" ||
+          (typeof body.rotationSpeed === "number" && Number.isFinite(body.rotationSpeed)) ||
+          (typeof body.laserBrightness === "number" && Number.isFinite(body.laserBrightness));
         const hasExplicitState = Boolean(body.state);
         let reqState = hasExplicitState ? String(body.state).toUpperCase() : "";
-        if (!reqState && (hasBrightness || hasColorTemp)) reqState = "ON";
+        if (!reqState && (hasBrightness || hasColorTemp || hasColor || reqEffect || hasProjectorCtrl)) reqState = "ON";
 
         const lightsSnapshot = buildCurrentLights();
         const findLightById = (id) => {
@@ -569,6 +1485,7 @@ function createHomeHubApp(opts = {}) {
             if (!isSwitch && reqState !== "OFF") {
               if (briRaw !== undefined) pl.brightness = briRaw;
               if (ctRaw !== undefined) pl.color_temp = ctRaw;
+              if (rgbColor) pl.color = { r: rgbColor[0], g: rgbColor[1], b: rgbColor[2] };
             }
             results.push({ target: resolved, source: "z2m", ...mqttClient.setZ2m(resolved, pl) });
           } else if (source === "ha") {
@@ -578,8 +1495,23 @@ function createHomeHubApp(opts = {}) {
             if (!isSwitch && svc === "turn_on") {
               if (briRaw !== undefined) data.brightness = briRaw;
               if (ctRaw !== undefined) data.color_temp = ctRaw;
+              if (rgbColor) data.rgb_color = rgbColor;
             }
             results.push({ target, source: "ha", ...(await haClient.callService(domain, svc, data)) });
+          } else if (source === "ble-bridge") {
+            const pl = { state: reqState, source: "home-hub" };
+            if (reqState !== "OFF") {
+              if (briPct !== null) pl.brightnessPct = briPct;
+              if (rgbColor) pl.color = { r: rgbColor[0], g: rgbColor[1], b: rgbColor[2] };
+              if (reqEffect) pl.effect = reqEffect;
+              if (reqSpeed !== undefined) pl.speed = reqSpeed;
+            }
+            results.push({ target, source: "ble-bridge", ...mqttClient.setBleLight(target, pl) });
+          } else if (source === "tuya-bridge") {
+            const pl = buildTuyaLightPayload({ ...body, state: reqState, source: "home-hub" });
+            results.push({ target, source: "tuya-bridge", ...mqttClient.setTuyaLight(target, pl) });
+          } else if (source === "wyze-bridge") {
+            results.push({ target, source: "wyze-bridge", ...(await wyzeBridgeClient.setSpotlight(target, reqState)) });
           } else {
             return sendJson(res, 400, { ok: false, error: `Unsupported light source '${source}'` });
           }
@@ -680,6 +1612,19 @@ function createHomeHubApp(opts = {}) {
                 if (ctRaw !== undefined && l.hasColorTemp) data.color_temp = ctRaw;
               }
               results.push({ target: l.target, source: "ha", ...(await haClient.callService(domain, svc, data)) });
+            } else if (l.source === "ble-bridge") {
+              const pl = { state: reqState, source: "home-hub" };
+              if (reqState !== "OFF") {
+                if (briPct !== null && l.hasBrightness) pl.brightnessPct = briPct;
+                if (rgbColor) pl.color = { r: rgbColor[0], g: rgbColor[1], b: rgbColor[2] };
+                if (reqEffect) pl.effect = reqEffect;
+              }
+              results.push({ target: l.target, source: "ble-bridge", ...mqttClient.setBleLight(l.target, pl) });
+            } else if (l.source === "tuya-bridge") {
+              const pl = buildTuyaLightPayload({ ...body, state: reqState, source: "home-hub" });
+              results.push({ target: l.target, source: "tuya-bridge", ...mqttClient.setTuyaLight(l.target, pl) });
+            } else if (l.source === "wyze-bridge") {
+              results.push({ target: l.target, source: "wyze-bridge", ...(await wyzeBridgeClient.setSpotlight(l.target, reqState)) });
             }
           }
           if (results.length === 0 && roomsToControl.every((r) => r.allOffline) && !includeOffline) {
@@ -1472,6 +2417,7 @@ function createHomeHubApp(opts = {}) {
         const domain = (urlObj.searchParams.get("domain") || "").trim().toLowerCase();
         const room = (urlObj.searchParams.get("room") || "").trim().toLowerCase();
         const source = (urlObj.searchParams.get("source") || "").trim().toLowerCase();
+        const integration = (urlObj.searchParams.get("integration") || "").trim().toLowerCase();
 
         const items = [];
         for (const fl of ov.house.floors) {
@@ -1480,7 +2426,14 @@ function createHomeHubApp(opts = {}) {
               items.push({
                 id: d.id,
                 source: d.source,
-                name: d.name,
+                name: d.displayName || d.name,
+                friendlyName: d.name,
+                entityId: d.entityId || null,
+                deviceId: d.deviceId || null,
+                deviceName: d.deviceName || null,
+                manufacturer: d.manufacturer || "",
+                model: d.modelId || "",
+                integration: d.integration || null,
                 roomId: r.id,
                 roomName: r.name,
                 floorName: fl.name,
@@ -1495,13 +2448,20 @@ function createHomeHubApp(opts = {}) {
         if (ov.homeAssistant.authenticated) {
           const haSnap = haClient.getSnapshot();
           for (const e of haSnap.entities) {
+            const mappedRoomId = resolveRoomIdForName(e.friendlyName || e.deviceName || e.entityId, e.areaName);
             items.push({
               id: e.entityId,
               source: "ha",
               name: e.friendlyName,
               entityId: e.entityId,
-              roomId: e.areaId || "unassigned",
-              roomName: e.areaName || "Unassigned",
+              deviceId: e.deviceId || null,
+              deviceName: e.deviceName || "",
+              manufacturer: e.manufacturer || "",
+              model: e.model || "",
+              integration: e.integration || null,
+              haAreaId: e.areaId || null,
+              roomId: mappedRoomId,
+              roomName: e.areaName || mappedRoomId,
               domain: e.domain,
               state: e.state,
               attributes: e.attributes,
@@ -1513,14 +2473,230 @@ function createHomeHubApp(opts = {}) {
           if (source && item.source !== source) return false;
           if (domain && String(item.domain || "").toLowerCase() !== domain) return false;
           if (room && String(item.roomId || "").toLowerCase() !== room) return false;
+          if (integration && String(item.integration || "").toLowerCase() !== integration) return false;
           if (q) {
-            const hay = `${item.name || ""} ${item.id || ""} ${item.roomName || ""} ${item.domain || ""}`.toLowerCase();
+            const hay = `${item.name || ""} ${item.friendlyName || ""} ${item.id || ""} ${item.entityId || ""} ${item.deviceName || ""} ${item.manufacturer || ""} ${item.model || ""} ${item.integration || ""} ${item.roomName || ""} ${item.domain || ""}`.toLowerCase();
             if (!hay.includes(q)) return false;
           }
           return true;
         });
 
         return sendJson(res, 200, { total: filtered.length, items: filtered.slice(0, 400) });
+      }
+
+      if (p === "/api/ha/devices" && req.method === "GET") {
+        const ov = buildCurrentOverview();
+        const ha = ov.homeAssistant || {};
+        const q = (urlObj.searchParams.get("q") || "").trim().toLowerCase();
+        const room = (urlObj.searchParams.get("room") || "").trim().toLowerCase();
+        const integration = (urlObj.searchParams.get("integration") || "").trim().toLowerCase();
+        const domain = (urlObj.searchParams.get("domain") || "").trim().toLowerCase();
+
+        const allDevices = Array.isArray(ha.devices) ? ha.devices : [];
+        const filtered = allDevices.filter((d) => {
+          if (room && String(d.roomId || "").toLowerCase() !== room) return false;
+          if (integration && String(d.integration || "").toLowerCase() !== integration) return false;
+          if (domain && !(Array.isArray(d.domains) && d.domains.some((dm) => String(dm).toLowerCase() === domain))) {
+            return false;
+          }
+          if (q) {
+            const hay = `${d.displayName || ""} ${d.name || ""} ${d.manufacturer || ""} ${d.model || ""} ${d.integration || ""} ${d.areaName || ""} ${d.roomId || ""} ${(d.entityIds || []).join(" ")}`.toLowerCase();
+            if (!hay.includes(q)) return false;
+          }
+          return true;
+        });
+
+        return sendJson(res, 200, {
+          ok: true,
+          reachable: Boolean(ha.reachable),
+          authenticated: Boolean(ha.authenticated),
+          entityCount: ha.entityCount || 0,
+          totalDevices: allDevices.length,
+          deviceCount: filtered.length,
+          integrations: ha.integrations || [],
+          areas: ha.areas || [],
+          devices: filtered.slice(0, 400),
+        });
+      }
+
+      if (p === "/api/control" && req.method === "POST") {
+        const body = await readJsonBody(req);
+        const rawTarget = String(body.target || body.entityId || body.name || body.device || "").trim();
+        if (!rawTarget) {
+          return sendJson(res, 400, { ok: false, error: "Missing target device or entity" });
+        }
+
+        const requestedSource = body.source ? String(body.source).trim().toLowerCase() : "";
+        const mqSnap = mqttClient.getSnapshot();
+        const haSnap = haClient.getSnapshot();
+        const looksLikeHaEntityId = /^[a-z0-9_]+\.[a-z0-9_]+$/i.test(rawTarget.replace(/^ha:/i, ""));
+
+        const z2mNames = [
+          ...((mqSnap && mqSnap.devices) || []).map((d) => d && d.friendlyName).filter(Boolean),
+          ...((mqSnap && mqSnap.groups) || []).map((g) => g && g.friendlyName).filter(Boolean),
+        ];
+        const exactZ2m =
+          requestedSource !== "ha" && requestedSource !== "ble-bridge" && requestedSource !== "tuya-bridge" && requestedSource !== "wyze-bridge" && !rawTarget.startsWith("ha:") && !looksLikeHaEntityId
+            ? z2mNames.find((n) => n.trim().toLowerCase() === rawTarget.toLowerCase()) || null
+            : null;
+
+        const exactWyze = findWyzeLightMatch(wyzeBridgeClient.getSnapshot(), rawTarget, requestedSource);
+        if (exactWyze && (requestedSource === "wyze-bridge" || !exactZ2m)) {
+          const nextState = body.state ? String(body.state).toUpperCase() : "TOGGLE";
+          const out = await wyzeBridgeClient.setSpotlight(exactWyze.camera || exactWyze.id, nextState);
+          if (out.ok) {
+            invalidateOverviewCache();
+            scheduleLightsBroadcast();
+          }
+          return sendJson(res, out.ok ? 200 : out.status || 503, { ...out, source: "wyze-bridge", target: exactWyze.id, name: exactWyze.name });
+        }
+
+        const exactTuya = findTuyaLightMatch(mqSnap, rawTarget, requestedSource);
+        if (exactTuya && (requestedSource === "tuya-bridge" || !exactZ2m)) {
+          const payload = buildTuyaLightPayload({ ...body, source: "home-hub" });
+          if (!payload.state) {
+            return sendJson(res, 400, { ok: false, error: "Missing control state or payload" });
+          }
+          const pub = mqttClient.setTuyaLight(exactTuya.id, payload);
+          if (pub.ok) {
+            invalidateOverviewCache();
+            scheduleLightsBroadcast();
+          }
+          return sendJson(res, pub.ok ? 200 : 503, { ...pub, source: "tuya-bridge", target: exactTuya.id, payload });
+        }
+
+        const bleList = (mqSnap && Array.isArray(mqSnap.bleLights)) ? mqSnap.bleLights : [];
+        const cleanBleTarget = rawTarget.replace(/^ble-bridge:/i, "").trim().toLowerCase();
+        const exactBle =
+          requestedSource !== "ha" && requestedSource !== "z2m" && !rawTarget.startsWith("ha:") && !looksLikeHaEntityId
+            ? bleList.find(
+                (b) =>
+                  b &&
+                  (String(b.id || "").toLowerCase() === cleanBleTarget ||
+                    String(b.name || "").trim().toLowerCase() === cleanBleTarget)
+              ) || null
+            : null;
+
+        if (exactBle && (requestedSource === "ble-bridge" || !exactZ2m)) {
+          const normState = body.state ? String(body.state).toUpperCase() : "";
+          const rgb = parseColorInput(body);
+          const reqEffect = typeof body.effect === "string" && body.effect.trim() ? body.effect.trim() : null;
+          const payload = { source: "home-hub" };
+          if (normState) payload.state = normState;
+          else if (rgb || reqEffect || typeof body.brightness === "number" || typeof body.brightnessPct === "number") {
+            payload.state = "ON";
+          }
+          if (typeof body.brightnessPct === "number" && Number.isFinite(body.brightnessPct)) {
+            payload.brightnessPct = Math.max(1, Math.min(100, Math.round(body.brightnessPct)));
+          } else if (typeof body.brightness === "number" && Number.isFinite(body.brightness)) {
+            payload.brightness = Math.max(1, Math.min(255, Math.round(body.brightness)));
+          }
+          if (rgb) payload.color = { r: rgb[0], g: rgb[1], b: rgb[2] };
+          if (reqEffect) payload.effect = reqEffect;
+          if (!payload.state) {
+            return sendJson(res, 400, { ok: false, error: "Missing control state or payload" });
+          }
+          const pub = mqttClient.setBleLight(exactBle.id, payload);
+          if (pub.ok) {
+            invalidateOverviewCache();
+            scheduleLightsBroadcast();
+          }
+          return sendJson(res, pub.ok ? 200 : 503, { ...pub, source: "ble-bridge", target: exactBle.id, payload });
+        }
+
+        let haResolved = null;
+        if (requestedSource === "ha" || rawTarget.startsWith("ha:") || looksLikeHaEntityId || !exactZ2m) {
+          if (haSnap && haSnap.authenticated) {
+            haResolved = resolveHaEntityTarget(rawTarget, haSnap);
+          }
+        }
+
+        if (requestedSource !== "z2m" && haResolved && haResolved.match && (requestedSource === "ha" || rawTarget.startsWith("ha:") || looksLikeHaEntityId || !exactZ2m)) {
+          const entity = haResolved.match;
+          const inv = buildHaServiceInvocation(entity, body);
+          const critMsg = isCriticalDevice(entity.entityId) || isCriticalDevice(entity.friendlyName);
+          const isPowerOff =
+            ["turn_off", "toggle"].includes(String(inv.service || "").toLowerCase()) ||
+            String(inv.domain || "").toLowerCase() === "switch";
+          if (critMsg && isPowerOff && body.confirmCritical !== true) {
+            return sendJson(res, 409, {
+              ok: false,
+              requiresConfirmation: true,
+              source: "ha",
+              target: entity.entityId,
+              warning: critMsg,
+            });
+          }
+          const result = await haClient.callService(inv.domain, inv.service, inv.data);
+          if (result.ok) invalidateOverviewCache();
+          return sendJson(res, result.ok ? 200 : result.status || 502, {
+            ...result,
+            source: "ha",
+            target: entity.entityId,
+            friendlyName: entity.friendlyName,
+            domain: inv.domain,
+            service: inv.service,
+            data: inv.data,
+          });
+        }
+
+        if (exactZ2m && requestedSource !== "ha") {
+          const critMsg = isCriticalDevice(exactZ2m.trim());
+          const normState = body.state ? String(body.state).toUpperCase() : "";
+          const rgb = parseColorInput(body);
+          const payload = body.payload && typeof body.payload === "object" ? { ...body.payload } : {};
+          if (normState) payload.state = normState;
+          else if (!payload.state && (rgb || typeof body.brightness === "number" || typeof body.brightnessPct === "number" || typeof body.colorTemp === "number")) {
+            payload.state = "ON";
+          }
+          if (typeof body.brightness === "number" && Number.isFinite(body.brightness)) {
+            payload.brightness = Math.max(1, Math.min(254, Math.round(body.brightness)));
+          } else if (typeof body.brightnessPct === "number" && Number.isFinite(body.brightnessPct)) {
+            payload.brightness = pctToBrightness(body.brightnessPct);
+          }
+          if (typeof body.colorTemp === "number" && Number.isFinite(body.colorTemp)) {
+            payload.color_temp = Math.round(body.colorTemp);
+          }
+          if (rgb) payload.color = { r: rgb[0], g: rgb[1], b: rgb[2] };
+
+          if (!Object.keys(payload).length) {
+            return sendJson(res, 400, { ok: false, error: "Missing control state or payload" });
+          }
+          const isTurningOff =
+            String(payload.state || "").toUpperCase() === "OFF" ||
+            String(payload.state || "").toUpperCase() === "TOGGLE";
+          if (critMsg && isTurningOff && body.confirmCritical !== true) {
+            return sendJson(res, 409, {
+              ok: false,
+              requiresConfirmation: true,
+              source: "z2m",
+              target: exactZ2m,
+              warning: critMsg,
+            });
+          }
+          const pub = mqttClient.setZ2m(exactZ2m, payload);
+          if (pub.ok) invalidateOverviewCache();
+          return sendJson(res, pub.ok ? 200 : 503, { ...pub, source: "z2m", target: exactZ2m, payload });
+        }
+
+        if (haResolved && haResolved.matches && haResolved.matches.length > 1) {
+          return sendJson(res, 400, {
+            ok: false,
+            error: `Ambiguous target '${rawTarget}' matched ${haResolved.matches.length} Home Assistant entities`,
+            matches: haResolved.matches.map((e) => ({
+              entityId: e.entityId,
+              friendlyName: e.friendlyName,
+              domain: e.domain,
+              manufacturer: e.manufacturer || "",
+              areaName: e.areaName || null,
+            })),
+          });
+        }
+
+        return sendJson(res, 404, {
+          ok: false,
+          error: `Device or entity '${rawTarget}' not found in Zigbee2MQTT or Home Assistant`,
+        });
       }
 
       if (p === "/api/stream" && req.method === "GET") {
@@ -1565,6 +2741,44 @@ function createHomeHubApp(opts = {}) {
         });
       }
 
+      if (p === "/api/cmd/execute" && req.method === "POST") {
+        const body = await readJsonBody(req);
+        return cmdProvider.handleHttpExecute(req, res, body);
+      }
+
+      if (p === "/api/cmd/catalog" && req.method === "GET") {
+        if (commandClient) {
+          try {
+            const cat = await commandClient.getCatalog({
+              domain: urlObj.searchParams.get("domain") || "",
+              surface: urlObj.searchParams.get("surface") || "home-hub",
+              q: urlObj.searchParams.get("q") || "",
+            });
+            if (cat && cat.ok) return sendJson(res, 200, cat);
+          } catch {}
+        }
+        return sendJson(res, 200, {
+          ok: true,
+          providers: [cmdProvider.manifest],
+          actions: cmdProvider.manifest.actions,
+          groups: [],
+        });
+      }
+
+      if (p === "/api/cmd/dispatch" && req.method === "POST") {
+        const body = await readJsonBody(req);
+        if (commandClient) {
+          try {
+            const disp = await commandClient.dispatch(body);
+            if (disp && typeof disp === "object") {
+              return sendJson(res, disp.httpStatus || (disp.requiresConfirmation ? 409 : disp.policyDenied ? 403 : disp.ok ? 200 : 502), disp);
+            }
+          } catch {}
+        }
+        const localRes = await cmdProvider.execute({ ...body, source: { surface: "home-hub", ...(body.source || {}) } });
+        return sendJson(res, localRes.statusCode || 200, localRes.reply);
+      }
+
       if (p === "/api/media/control" && req.method === "POST") {
         const body = await readJsonBody(req);
         const action = String(body.action || "").trim();
@@ -1596,6 +2810,17 @@ function createHomeHubApp(opts = {}) {
           targetId: body.targetId || (body.params && body.params.targetId) || undefined,
           actor: "user",
         };
+        if (commandClient) {
+          try {
+            const busActionId = action === "play" ? "media.play" : action === "switch-target" ? "media.switch_target" : "media.control";
+            const disp = await commandClient.dispatch({
+              actionId: busActionId,
+              params: { ...params, action, scope, sessionId: body.sessionId, provider: body.provider },
+              source: { surface: "home-hub" },
+            });
+            if (disp && disp.ok) return sendJson(res, 200, disp);
+          } catch {}
+        }
         const pub = mqttClient.sendMediaCommand({ scope, action, params });
         return sendJson(res, pub.ok ? 200 : 503, pub);
       }
@@ -1614,6 +2839,16 @@ function createHomeHubApp(opts = {}) {
         if (!targetId) {
           return sendJson(res, 400, { ok: false, error: "Missing targetId" });
         }
+        if (commandClient) {
+          try {
+            const disp = await commandClient.dispatch({
+              actionId: "gamepad.route",
+              params: { targetId, actor: body.actor || "home-hub" },
+              source: { surface: "home-hub" },
+            });
+            if (disp && disp.ok) return sendJson(res, 200, { ...disp, targetId });
+          } catch {}
+        }
         const pub = mqttClient.sendGamepadCommand({
           action: "route",
           params: { targetId, actor: body.actor || "home-hub" },
@@ -1626,6 +2861,16 @@ function createHomeHubApp(opts = {}) {
         const mode = String(body.mode || "").trim().toLowerCase();
         if (mode !== "auto" && mode !== "manual") {
           return sendJson(res, 400, { ok: false, error: "Invalid mode (must be 'auto' or 'manual')" });
+        }
+        if (commandClient) {
+          try {
+            const disp = await commandClient.dispatch({
+              actionId: "gamepad.mode",
+              params: { mode, actor: body.actor || "home-hub" },
+              source: { surface: "home-hub" },
+            });
+            if (disp && disp.ok) return sendJson(res, 200, { ...disp, mode });
+          } catch {}
         }
         const pub = mqttClient.sendGamepadCommand({
           action: "mode",
@@ -1640,8 +2885,15 @@ function createHomeHubApp(opts = {}) {
         const floorId = body.floorId ? String(body.floorId) : null;
         const state = String(body.state || "OFF").toUpperCase() === "ON" ? "ON" : "OFF";
         const brightness = typeof body.brightness === "number" ? Math.min(254, Math.max(1, Math.round(body.brightness))) : undefined;
+        const colorTemp = typeof body.colorTemp === "number" && Number.isFinite(body.colorTemp) ? Math.round(body.colorTemp) : undefined;
+        const rgbColor = parseColorInput(body);
         const includeStale = body.includeStale === true;
-        const pl = brightness !== undefined && state === "ON" ? { state, brightness } : { state };
+        const pl = { state };
+        if (state === "ON") {
+          if (brightness !== undefined) pl.brightness = brightness;
+          if (colorTemp !== undefined) pl.color_temp = colorTemp;
+          if (rgbColor) pl.color = { r: rgbColor[0], g: rgbColor[1], b: rgbColor[2] };
+        }
 
         const ov = buildCurrentOverview();
         const mqSnap = mqttClient.getSnapshot();
@@ -1695,7 +2947,11 @@ function createHomeHubApp(opts = {}) {
           } else if (d.source === "ha" && d.entityId) {
             const svc = state === "ON" ? "turn_on" : "turn_off";
             const data = { entity_id: d.entityId };
-            if (brightness !== undefined && state === "ON") data.brightness = brightness;
+            if (state === "ON") {
+              if (brightness !== undefined) data.brightness = brightness;
+              if (colorTemp !== undefined) data.color_temp = colorTemp;
+              if (rgbColor) data.rgb_color = rgbColor;
+            }
             results.push({ name: d.name, ...(await haClient.callService("light", svc, data)) });
           }
         }
@@ -1725,7 +2981,10 @@ function createHomeHubApp(opts = {}) {
         const body = await readJsonBody(req);
         const { domain, service, data = {}, confirmCritical = false } = body;
         const entityId = String(data.entity_id || "");
-        const critMsg = isCriticalDevice(entityId);
+        const st = entityId ? haClient.getState(entityId) : null;
+        const critMsg =
+          isCriticalDevice(entityId) ||
+          (st && st.attributes && st.attributes.friendly_name ? isCriticalDevice(st.attributes.friendly_name) : null);
         const isPowerOff =
           ["turn_off", "toggle"].includes(String(service || "").toLowerCase()) ||
           String(domain || "").toLowerCase() === "switch";
@@ -1738,6 +2997,7 @@ function createHomeHubApp(opts = {}) {
           });
         }
         const result = await haClient.callService(domain, service, data);
+        if (result.ok) invalidateOverviewCache();
         return sendJson(res, result.ok ? 200 : result.status || 500, result);
       }
 
@@ -1756,6 +3016,28 @@ function createHomeHubApp(opts = {}) {
       const frSnapMatch = p.match(/^\/api\/frigate\/camera\/([^/]+)\/latest\.jpg$/);
       if (frSnapMatch && req.method === "GET") {
         return frigateClient.proxyCameraSnapshot(decodeURIComponent(frSnapMatch[1]), urlObj.search, res);
+      }
+
+      const frStreamMatch = p.match(/^\/api\/frigate\/camera\/([^/]+)\/stream\.mp4$/);
+      if (frStreamMatch && req.method === "GET") {
+        return frigateClient.proxyCameraStream(
+          decodeURIComponent(frStreamMatch[1]),
+          urlObj.searchParams.get("src"),
+          req,
+          res
+        );
+      }
+
+      const frPtzMatch = p.match(/^\/api\/frigate\/camera\/([^/]+)\/ptz$/);
+      if (frPtzMatch && req.method === "GET") {
+        const out = await cameraPtzClient.refreshStatus(decodeURIComponent(frPtzMatch[1]));
+        return sendJson(res, out.ok ? 200 : 502, out);
+      }
+      if (frPtzMatch && req.method === "POST") {
+        const body = await readJsonBody(req);
+        const out = await cameraPtzClient.execute(decodeURIComponent(frPtzMatch[1]), body || {});
+        if (out.ok) scheduleOverviewBroadcast();
+        return sendJson(res, out.ok ? 200 : 400, out);
       }
 
       const frEventAssetMatch = p.match(/^\/api\/frigate\/events\/([^/]+)\/(thumbnail\.jpg|snapshot\.jpg|clip\.mp4)$/);
@@ -1783,6 +3065,20 @@ function createHomeHubApp(opts = {}) {
           { haClient, mqttClient }
         );
         return sendJson(res, out.ok ? 200 : 400, out);
+      }
+
+      const frCamSpotMatch = p.match(/^\/api\/frigate\/camera\/([^/]+)\/spotlight$/);
+      if (frCamSpotMatch && req.method === "POST") {
+        const camName = decodeURIComponent(frCamSpotMatch[1]);
+        const body = await readJsonBody(req).catch(() => ({}));
+        const desired = body && body.state !== undefined ? body.state : "TOGGLE";
+        const out = await wyzeBridgeClient.setSpotlight(camName, desired);
+        if (out.ok) {
+          invalidateOverviewCache();
+          scheduleLightsBroadcast();
+          scheduleOverviewBroadcast();
+        }
+        return sendJson(res, out.ok ? 200 : out.status || 502, out);
       }
 
       // ---------------- Google Mesh WiFi & Pipeline Optimization API ----------------
@@ -1888,6 +3184,7 @@ function createHomeHubApp(opts = {}) {
         config = saveConfig(body, opts.configPath);
         haClient.updateConfig({ url: config.haUrl, fallbackUrl: config.haFallbackUrl, token: config.haToken });
         frigateClient.updateConfig({ url: config.frigateUrl, fallbackUrl: config.frigateFallbackUrl });
+        wyzeBridgeClient.updateConfig({ url: config.wyzeBridgeUrl, fallbackUrl: config.wyzeBridgeFallbackUrl });
         mqttClient.updateHost(config.mqttHost, config.mqttFallbackHost, config.mqttPort);
         googleWifiClient.updateConfig({
           rootIp: config.wifiRootIp,
@@ -1914,6 +3211,7 @@ function createHomeHubApp(opts = {}) {
         config = saveConfig(body, opts.configPath);
         haClient.updateConfig({ url: config.haUrl, fallbackUrl: config.haFallbackUrl, token: config.haToken });
         frigateClient.updateConfig({ url: config.frigateUrl, fallbackUrl: config.frigateFallbackUrl });
+        wyzeBridgeClient.updateConfig({ url: config.wyzeBridgeUrl, fallbackUrl: config.wyzeBridgeFallbackUrl });
         mqttClient.updateHost(config.mqttHost, config.mqttFallbackHost, config.mqttPort);
         googleWifiClient.updateConfig({
           rootIp: config.wifiRootIp,
@@ -1938,8 +3236,14 @@ function createHomeHubApp(opts = {}) {
 
   function start() {
     mqttClient.start();
+    if (bus && typeof bus.start === "function") bus.start();
+    cmdProvider.start();
     haClient.start();
     frigateClient.start();
+    if (!opts.disablePollers && (config.wyzeBridgeUrl || config.wyzeBridgeFallbackUrl)) {
+      wyzeBridgeClient.start();
+    }
+    cameraPtzClient.start();
     clusterClient.start();
     if (!opts.disableWifiPolling) googleWifiClient.start();
     const port = opts.port !== undefined ? opts.port : config.port;
@@ -1967,9 +3271,13 @@ function createHomeHubApp(opts = {}) {
       } catch {}
     }
     lightsSseClients.clear();
+    cmdProvider.stop();
+    if (bus && typeof bus.stop === "function") bus.stop();
     mqttClient.stop();
     haClient.stop();
     frigateClient.stop();
+    wyzeBridgeClient.stop();
+    cameraPtzClient.stop();
     clusterClient.stop();
     googleWifiClient.stop();
     return new Promise((resolve) => server.close(() => resolve()));
@@ -1979,6 +3287,7 @@ function createHomeHubApp(opts = {}) {
     server,
     start,
     stop,
+    cmdProvider,
     getConfig: () => getPublicConfig(config),
     buildCurrentOverview,
     buildCurrentFloorplan,
@@ -1999,4 +3308,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { createHomeHubApp };
+module.exports = { createHomeHubApp, parseColorInput, resolveHaEntityTarget, buildHaServiceInvocation };

@@ -379,7 +379,9 @@
 
   function buildOfflineLightRow(room, light) {
     var row = el("div", { className: "l-light-row is-offline" });
-    var metaText = "Offline / Unplugged" + (light.rawOn ? " · Last: On" : " · Last: Off");
+    var metaText = light.needsLocalKey && light.statusDetail
+      ? light.statusDetail
+      : ("Offline / Unplugged" + (light.rawOn ? " · Last: On" : " · Last: Off"));
 
     var tryOnBtn = el("button", { type: "button", className: "l-try-btn", textContent: "Try On" });
     tryOnBtn.onclick = function () {
@@ -477,8 +479,11 @@
     if (light.hasBrightness && light.on && light.brightnessPct != null) {
       metaParts.push(light.brightnessPct + "%");
     }
+    if (light.on && light.effect) {
+      metaParts.push(formatEffectLabel(light.effect));
+    }
     if (!light.online) {
-      metaParts.push("Offline");
+      metaParts.push(light.needsLocalKey && light.statusDetail ? light.statusDetail : "Offline");
     }
 
     var toggleBtn = el("button", {
@@ -499,7 +504,7 @@
     ]);
     row.appendChild(top);
 
-    if (light.hasBrightness || light.hasColorTemp) {
+    if (light.hasBrightness || light.hasColorTemp || (light.hasEffect && light.effectList && light.effectList.length) || light.hasLaser || light.hasNebula || light.hasRotationSpeed) {
       var ctrl = el("div", { className: "l-light-ctrl" });
       if (light.hasBrightness) {
         var dragId = "light:" + light.id;
@@ -555,6 +560,92 @@
           })(presets[c]);
         }
         ctrl.appendChild(ctRow);
+      }
+
+      if (light.hasEffect && light.effectList && light.effectList.length) {
+        var effWrap = el("div", { className: "l-effect-wrap" });
+        var effSel = el("select", {
+          className: "l-effect-select",
+          "aria-label": light.name + " effect"
+        });
+        for (var eIdx = 0; eIdx < light.effectList.length; eIdx += 1) {
+          var effVal = light.effectList[eIdx];
+          var opt = el("option", {
+            value: effVal,
+            textContent: formatEffectLabel(effVal)
+          });
+          if (light.effect === effVal) opt.selected = true;
+          effSel.appendChild(opt);
+        }
+        effSel.onchange = function () {
+          setLightEffect(room.id, light, effSel.value);
+        };
+        effWrap.appendChild(el("span", { className: "l-bri-label", textContent: "Effect" }));
+        effWrap.appendChild(effSel);
+        ctrl.appendChild(effWrap);
+      }
+
+      if (light.hasLaser || light.hasNebula) {
+        var projRow = el("div", { className: "l-ct-row" });
+        if (light.hasLaser) {
+          var laserOn = light.laser !== false;
+          var laserBtn = el("button", {
+            type: "button",
+            className: "l-ct-btn" + (laserOn ? " is-active" : ""),
+            textContent: laserOn ? "Laser: On" : "Laser: Off"
+          });
+          laserBtn.onclick = function () {
+            setLightProjectorField(room.id, light, { laser: !laserOn });
+          };
+          projRow.appendChild(laserBtn);
+        }
+        if (light.hasNebula) {
+          var nebulaOn = light.nebula !== false;
+          var nebulaBtn = el("button", {
+            type: "button",
+            className: "l-ct-btn" + (nebulaOn ? " is-active" : ""),
+            textContent: nebulaOn ? "Nebula: On" : "Nebula: Off"
+          });
+          nebulaBtn.onclick = function () {
+            setLightProjectorField(room.id, light, { nebula: !nebulaOn });
+          };
+          projRow.appendChild(nebulaBtn);
+        }
+        ctrl.appendChild(projRow);
+      }
+
+      if (light.hasRotationSpeed) {
+        var rotDragId = "rot:" + light.id;
+        var curSpeed = light.rotationSpeed != null ? light.rotationSpeed : 40;
+        var rotLabel = el("div", {
+          className: "l-bri-val",
+          textContent: curSpeed + "%"
+        });
+        var rotSlider = el("input", {
+          type: "range",
+          className: "l-slider",
+          min: "0",
+          max: "100",
+          value: String(curSpeed),
+          "aria-label": light.name + " rotation speed"
+        });
+        rotSlider.oninput = function () {
+          state.draggingKey = rotDragId;
+          var spd = parseInt(rotSlider.value, 10) || 0;
+          rotLabel.textContent = spd + "%";
+          scheduleProjectorSpeedSlider(room.id, light, spd);
+        };
+        rotSlider.onchange = function () {
+          var spd = parseInt(rotSlider.value, 10) || 0;
+          state.draggingKey = null;
+          clearSliderTimer(rotDragId);
+          setLightProjectorField(room.id, light, { rotationSpeed: spd });
+        };
+        ctrl.appendChild(el("div", { className: "l-bri-head" }, [
+          el("span", { className: "l-bri-label", textContent: "Rotation Speed" }),
+          rotLabel
+        ]));
+        ctrl.appendChild(rotSlider);
       }
       row.appendChild(ctrl);
     }
@@ -699,6 +790,32 @@
     }, rollback, true);
   }
 
+  function formatEffectLabel(eff) {
+    var parts = String(eff || "").split("_");
+    var out = [];
+    for (var i = 0; i < parts.length; i += 1) {
+      if (!parts[i]) continue;
+      out.push(parts[i].charAt(0).toUpperCase() + parts[i].slice(1));
+    }
+    return out.join(" ");
+  }
+
+  function setLightEffect(roomId, light, effectName) {
+    var rollback = cloneData(state.data);
+    light.on = true;
+    light.effect = effectName;
+    recomputeSummary(state.data);
+    renderAll();
+    sendControl({
+      id: light.id,
+      source: light.source,
+      target: light.target,
+      kind: light.kind,
+      state: "ON",
+      effect: effectName
+    }, rollback, true);
+  }
+
   function setLightColorTemp(roomId, light, mired) {
     var rollback = cloneData(state.data);
     light.on = true;
@@ -713,6 +830,36 @@
       state: "ON",
       colorTemp: mired
     }, rollback, true);
+  }
+
+  function setLightProjectorField(roomId, light, patch) {
+    var rollback = cloneData(state.data);
+    light.on = true;
+    if (typeof patch.laser === "boolean") light.laser = patch.laser;
+    if (typeof patch.nebula === "boolean") light.nebula = patch.nebula;
+    if (typeof patch.rotationSpeed === "number") light.rotationSpeed = patch.rotationSpeed;
+    recomputeSummary(state.data);
+    renderAll();
+    var payload = {
+      id: light.id,
+      source: light.source,
+      target: light.target,
+      kind: light.kind,
+      state: "ON"
+    };
+    if (typeof patch.laser === "boolean") payload.laser = patch.laser;
+    if (typeof patch.nebula === "boolean") payload.nebula = patch.nebula;
+    if (typeof patch.rotationSpeed === "number") payload.rotationSpeed = patch.rotationSpeed;
+    sendControl(payload, rollback, true);
+  }
+
+  function scheduleProjectorSpeedSlider(roomId, light, speedPct) {
+    var key = "rot:" + light.id;
+    clearSliderTimer(key);
+    state.sliderTimers[key] = setTimeout(function () {
+      delete state.sliderTimers[key];
+      setLightProjectorField(roomId, light, { rotationSpeed: speedPct });
+    }, 180);
   }
 
   function handleAllOff() {
